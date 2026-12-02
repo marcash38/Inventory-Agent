@@ -100,6 +100,130 @@ def standard_normal_loss_function(z: float) -> float:
 
 
 # =====================================================================
+# Time-Unit Normalization & Conversion Helpers
+# =====================================================================
+
+_EOQ_PERIOD_ALIASES: Dict[str, str] = {
+    "daily": "daily",
+    "day": "daily",
+    "days": "daily",
+    "per day": "daily",
+    "weekly": "weekly",
+    "week": "weekly",
+    "weeks": "weekly",
+    "per week": "weekly",
+    "monthly": "monthly",
+    "month": "monthly",
+    "months": "monthly",
+    "per month": "monthly",
+    "annual": "annual",
+    "annually": "annual",
+    "yearly": "annual",
+    "year": "annual",
+    "years": "annual",
+    "per year": "annual",
+}
+
+_ROP_UNIT_ALIASES: Dict[str, str] = {
+    "day": "days",
+    "days": "days",
+    "daily": "days",
+    "per day": "days",
+    "week": "weeks",
+    "weeks": "weeks",
+    "weekly": "weeks",
+    "per week": "weeks",
+    "month": "months",
+    "months": "months",
+    "monthly": "months",
+    "per month": "months",
+    "year": "years",
+    "years": "years",
+    "annual": "years",
+    "annually": "years",
+    "yearly": "years",
+    "per year": "years",
+}
+
+
+def normalize_time_period(period: str) -> str:
+    """Normalizes demand/holding cost period labels to: 'daily', 'weekly', 'monthly', or 'annual'."""
+    key = str(period).strip().lower()
+    if key not in _EOQ_PERIOD_ALIASES:
+        raise ValueError(
+            f"Unsupported time period '{period}'. Supported periods: daily, weekly, monthly, annual."
+        )
+    return _EOQ_PERIOD_ALIASES[key]
+
+
+def get_annualization_factor(
+    period: str,
+    work_days: float = 365.0,
+    weeks_per_year: float = 52.0,
+    months_per_year: float = 12.0,
+) -> float:
+    """Returns the multiplicative factor to convert a rate per `period` into an annual rate."""
+    if work_days <= 0:
+        raise ValueError(f"Operating days per year (work_days) must be positive, got {work_days}")
+    if weeks_per_year <= 0:
+        raise ValueError(f"Weeks per year must be positive, got {weeks_per_year}")
+    if months_per_year <= 0:
+        raise ValueError(f"Months per year must be positive, got {months_per_year}")
+
+    norm = normalize_time_period(period)
+    if norm == "daily":
+        return float(work_days)
+    if norm == "weekly":
+        return float(weeks_per_year)
+    if norm == "monthly":
+        return float(months_per_year)
+    return 1.0
+
+
+def normalize_rop_time_unit(unit: str) -> str:
+    """Normalizes ROP/Safety Stock time units to: 'days', 'weeks', 'months', or 'years'."""
+    key = str(unit).strip().lower()
+    if key not in _ROP_UNIT_ALIASES:
+        raise ValueError(
+            f"Unsupported time unit '{unit}'. Supported units: days, weeks, months, years."
+        )
+    return _ROP_UNIT_ALIASES[key]
+
+
+def get_time_unit_conversion_factor(
+    from_unit: str,
+    to_unit: str,
+    days_per_week: float = 7.0,
+    days_per_month: float = 30.0,
+    days_per_year: float = 365.0,
+) -> float:
+    """
+    Returns factor k such that a duration in `from_unit` multiplied by k equals
+    the equivalent duration in `to_unit`.
+    Example: from_unit='weeks', to_unit='days', days_per_week=5.0 -> k = 5.0.
+    """
+    if days_per_week <= 0:
+        raise ValueError(f"days_per_week must be positive, got {days_per_week}")
+    if days_per_month <= 0:
+        raise ValueError(f"days_per_month must be positive, got {days_per_month}")
+    if days_per_year <= 0:
+        raise ValueError(f"days_per_year must be positive, got {days_per_year}")
+
+    u_from = normalize_rop_time_unit(from_unit)
+    u_to = normalize_rop_time_unit(to_unit)
+    if u_from == u_to:
+        return 1.0
+
+    unit_in_days = {
+        "days": 1.0,
+        "weeks": float(days_per_week),
+        "months": float(days_per_month),
+        "years": float(days_per_year),
+    }
+    return unit_in_days[u_from] / unit_in_days[u_to]
+
+
+# =====================================================================
 # Result Data Structures
 # =====================================================================
 
@@ -129,6 +253,12 @@ class EOQResult:
     total_acquisition_cost: Optional[float] = None
     lead_time_days: Optional[float] = None
     reorder_point: Optional[float] = None
+    demand_period: str = "annual"
+    holding_cost_period: str = "annual"
+    original_demand: Optional[float] = None
+    original_holding_cost: Optional[float] = None
+    original_inputs: Dict[str, Any] = field(default_factory=dict)
+    converted_inputs: Dict[str, Any] = field(default_factory=dict)
     intermediate_calculations: Dict[str, Any] = field(default_factory=dict)
     final_answer: Dict[str, Any] = field(default_factory=dict)
     assumptions: List[str] = field(default_factory=list)
@@ -192,6 +322,11 @@ class SafetyStockROPResult:
     order_quantity: Optional[float] = None
     expected_shortage_per_cycle: Optional[float] = None
     fill_rate: Optional[float] = None
+    demand_time_unit: str = "days"
+    lead_time_unit: str = "days"
+    formula_used: str = ""
+    original_inputs: Dict[str, Any] = field(default_factory=dict)
+    converted_inputs: Dict[str, Any] = field(default_factory=dict)
     intermediate_calculations: Dict[str, Any] = field(default_factory=dict)
     final_answer: Dict[str, Any] = field(default_factory=dict)
     assumptions: List[str] = field(default_factory=list)
@@ -256,6 +391,43 @@ class NewsvendorResult:
     checks: List[VerificationCheck] = field(default_factory=list)
 
 
+@dataclass
+class MulticriteriaItemResult:
+    sku: str
+    annual_demand: float
+    unit_cost: float
+    annual_dollar_usage: float
+    lead_time: float
+    item_criticality: float
+    demand_variability: float
+    normalized_values: Dict[str, float] = field(default_factory=dict)
+    weighted_contributions: Dict[str, float] = field(default_factory=dict)
+    weighted_score: float = 0.0
+    rank: int = 0
+    cumulative_score_pct: float = 0.0
+    cumulative_dollar_usage_pct: float = 0.0
+    abc_class: str = "C"
+
+
+@dataclass
+class MulticriteriaABCResult:
+    items: List[MulticriteriaItemResult]
+    selected_criteria: List[str]
+    weights: Dict[str, float]
+    weights_pct: Dict[str, float]
+    criteria_directions: Dict[str, str]
+    normalization_stats: Dict[str, Dict[str, Any]]
+    threshold_method: str
+    class_a_threshold: float
+    class_b_threshold: float
+    class_summary: Dict[str, Dict[str, Any]]
+    total_items: int
+    total_annual_dollar_usage: float
+    intermediate_calculations: Dict[str, Any] = field(default_factory=dict)
+    final_answer: Dict[str, Any] = field(default_factory=dict)
+    assumptions: List[str] = field(default_factory=list)
+    checks: List[VerificationCheck] = field(default_factory=list)
+
 # =====================================================================
 # 1. Economic Order Quantity (EOQ): calculate_eoq()
 # =====================================================================
@@ -269,27 +441,46 @@ def calculate_eoq(
     holding_cost_rate: Optional[float] = None,
     unit_cost: Optional[float] = None,
     lead_time_days: Optional[float] = None,
-    work_days: float = 365.0
+    work_days: float = 365.0,
+    demand_period: str = "annual",
+    holding_cost_period: str = "annual",
+    weeks_per_year: float = 52.0,
+    months_per_year: float = 12.0,
 ) -> EOQResult:
     """
-    Deterministic Economic Order Quantity calculation:
-        Q* = sqrt(2 * D * S / H)
+    Deterministic Economic Order Quantity calculation with consistent annual time units:
+        Q* = sqrt(2 * D_annual * S / H_annual)
 
-    Validates inputs, returns structured results with intermediate calculations,
-    final answer, assumptions, and domain verification. Never invents missing numerical inputs.
+    Converts daily, weekly, monthly, or annual demand and holding costs to consistent
+    annual units before computing EOQ. Never invents missing numerical inputs.
     """
     assumptions: List[str] = [
         "Demand occurs at a constant, continuous rate over the planning horizon.",
-        "Replenishment lots arrive in full simultaneously (zero production replenishment lead time).",
-        "No shortages or stockouts are permitted."
+        "Replenishment lots arrive in full simultaneously (instantaneous receipt).",
+        "No shortages or stockouts are permitted.",
     ]
 
-    # Resolve demand aliases
-    d_val = annual_demand if annual_demand is not None else demand
-    if d_val is None:
+    # Resolve demand aliases and period
+    d_raw = annual_demand if annual_demand is not None else demand
+    if d_raw is None:
         raise ValueError("Missing required numerical input: annual_demand (or demand) must be provided.")
-    if d_val <= 0:
-        raise ValueError(f"Annual demand must be strictly positive, got {d_val}")
+    if d_raw <= 0:
+        raise ValueError(f"Demand must be strictly positive, got {d_raw}")
+
+    norm_demand_period = normalize_time_period(demand_period)
+    demand_factor = get_annualization_factor(
+        norm_demand_period,
+        work_days=work_days,
+        weeks_per_year=weeks_per_year,
+        months_per_year=months_per_year,
+    )
+    d_val = float(d_raw) * demand_factor
+
+    if norm_demand_period != "annual":
+        assumptions.append(
+            f"Converted {norm_demand_period} demand ({d_raw:,.2f} units/{norm_demand_period[:-2] if norm_demand_period != 'daily' else 'day'}) "
+            f"to annual demand D = {d_raw:,.2f} * {demand_factor:g} = {d_val:,.2f} units/year."
+        )
 
     # Resolve ordering cost
     if ordering_cost is None:
@@ -297,24 +488,51 @@ def calculate_eoq(
     if ordering_cost <= 0:
         raise ValueError(f"Ordering cost must be strictly positive, got {ordering_cost}")
 
-    # Resolve holding cost (fixed per unit or rate * unit_cost)
-    h_val = holding_cost_per_unit if holding_cost_per_unit is not None else holding_cost
-    if h_val is None:
+    # Resolve holding cost (fixed per unit or rate * unit_cost) and period
+    norm_holding_period = normalize_time_period(holding_cost_period)
+    holding_factor = get_annualization_factor(
+        norm_holding_period,
+        work_days=work_days,
+        weeks_per_year=weeks_per_year,
+        months_per_year=months_per_year,
+    )
+
+    h_raw = holding_cost_per_unit if holding_cost_per_unit is not None else holding_cost
+    derived_from_rate = False
+    if h_raw is None:
         if holding_cost_rate is not None and unit_cost is not None:
             if holding_cost_rate <= 0:
                 raise ValueError(f"Holding cost rate must be positive, got {holding_cost_rate}")
             if unit_cost <= 0:
                 raise ValueError(f"Unit cost must be positive, got {unit_cost}")
-            h_val = holding_cost_rate * unit_cost
-            assumptions.append(f"Derived holding cost per unit H = {holding_cost_rate*100:.1f}% * ${unit_cost:.2f} = ${h_val:.2f}/unit/yr.")
+            h_raw = holding_cost_rate * unit_cost
+            derived_from_rate = True
         else:
-            raise ValueError("Missing required numerical input: either holding_cost_per_unit (or holding_cost) OR (holding_cost_rate and unit_cost) must be provided.")
-    
-    if h_val <= 0:
-        raise ValueError(f"Holding cost must be strictly positive, got {h_val}")
+            raise ValueError(
+                "Missing required numerical input: either holding_cost_per_unit (or holding_cost) "
+                "OR (holding_cost_rate and unit_cost) must be provided."
+            )
 
-    # Optimal EOQ Calculation
-    q_star = math.sqrt((2.0 * d_val * ordering_cost) / h_val)
+    if h_raw <= 0:
+        raise ValueError(f"Holding cost must be strictly positive, got {h_raw}")
+
+    h_val = float(h_raw) * holding_factor
+    if norm_holding_period != "annual":
+        assumptions.append(
+            f"Converted {norm_holding_period} holding cost (${h_raw:,.4f}/unit/{norm_holding_period[:-2] if norm_holding_period != 'daily' else 'day'}) "
+            f"to annual holding cost H = ${h_raw:,.4f} * {holding_factor:g} = ${h_val:,.4f}/unit/year."
+        )
+    if derived_from_rate:
+        assumptions.append(
+            f"Derived holding cost per unit H = {holding_cost_rate*100:.1f}% * ${unit_cost:.2f}"
+            + (f" * {holding_factor:g}" if norm_holding_period != "annual" else "")
+            + f" = ${h_val:.2f}/unit/yr."
+        )
+
+    # Optimal EOQ Calculation (both D and H are strictly annual)
+    numerator_2ds = 2.0 * d_val * ordering_cost
+    ratio_2ds_over_h = numerator_2ds / h_val
+    q_star = math.sqrt(ratio_2ds_over_h)
 
     # Intermediate calculations
     annual_ordering_cost = (d_val / q_star) * ordering_cost
@@ -340,24 +558,56 @@ def calculate_eoq(
 
     # Domain verification checks
     checks: List[VerificationCheck] = [
-        VerificationCheck("Demand Positivity", d_val > 0, f"Annual demand D = {d_val:,.0f} units is positive"),
+        VerificationCheck("Demand Positivity", d_val > 0, f"Annualized demand D = {d_val:,.2f} units/year is positive"),
         VerificationCheck("Ordering Cost Positivity", ordering_cost > 0, f"Ordering cost S = ${ordering_cost:,.2f} is positive"),
-        VerificationCheck("Holding Cost Positivity", h_val > 0, f"Holding cost H = ${h_val:,.2f}/unit/year is positive"),
+        VerificationCheck("Holding Cost Positivity", h_val > 0, f"Annualized holding cost H = ${h_val:,.4f}/unit/year is positive"),
+        VerificationCheck(
+            "Time-Unit Consistency",
+            True,
+            f"Harmonized demand ({norm_demand_period} x {demand_factor:g} -> {d_val:,.2f}/yr) and holding cost "
+            f"({norm_holding_period} x {holding_factor:g} -> ${h_val:,.4f}/unit/yr) to consistent annual units."
+        ),
         VerificationCheck(
             "EOQ First-Order Optimality Condition",
             abs(annual_ordering_cost - annual_holding_cost) / total_inventory_cost < 0.0001,
             f"Annual Ordering Cost (${annual_ordering_cost:,.2f}) strictly balances Annual Holding Cost (${annual_holding_cost:,.2f})."
-        )
+        ),
     ]
 
+    original_inputs: Dict[str, Any] = {
+        "demand": float(d_raw),
+        "demand_period": norm_demand_period,
+        "ordering_cost": float(ordering_cost),
+        "holding_cost": float(h_raw),
+        "holding_cost_period": norm_holding_period,
+        "holding_cost_rate": holding_cost_rate,
+        "unit_cost": unit_cost,
+        "work_days_per_year": float(work_days),
+        "weeks_per_year": float(weeks_per_year),
+        "months_per_year": float(months_per_year),
+        "lead_time_days": lead_time_days,
+    }
+
+    converted_inputs: Dict[str, Any] = {
+        "annual_demand_D": d_val,
+        "demand_annualization_factor": demand_factor,
+        "ordering_cost_S": float(ordering_cost),
+        "annual_holding_cost_H": h_val,
+        "holding_annualization_factor": holding_factor,
+    }
+
     intermediate = {
+        "numerator_2DS": numerator_2ds,
+        "ratio_2DS_over_H": ratio_2ds_over_h,
         "annual_ordering_cost": annual_ordering_cost,
         "annual_holding_cost": annual_holding_cost,
         "total_inventory_cost": total_inventory_cost,
         "orders_per_year": orders_per_year,
         "cycle_time_years": cycle_time_years,
         "cycle_time_days": cycle_time_days,
-        "average_cycle_inventory": average_cycle_inventory
+        "average_cycle_inventory": average_cycle_inventory,
+        "original_inputs": original_inputs,
+        "converted_inputs": converted_inputs,
     }
     if annual_purchasing_cost is not None:
         intermediate["annual_purchasing_cost"] = annual_purchasing_cost
@@ -368,7 +618,7 @@ def calculate_eoq(
     final_ans = {
         "optimal_order_quantity": q_star,
         "rounded_order_quantity": round(q_star),
-        "total_annual_inventory_cost": total_inventory_cost
+        "total_annual_inventory_cost": total_inventory_cost,
     }
 
     return EOQResult(
@@ -388,10 +638,16 @@ def calculate_eoq(
         total_acquisition_cost=total_acquisition_cost,
         lead_time_days=lead_time_days,
         reorder_point=reorder_point,
+        demand_period=norm_demand_period,
+        holding_cost_period=norm_holding_period,
+        original_demand=float(d_raw),
+        original_holding_cost=float(h_raw),
+        original_inputs=original_inputs,
+        converted_inputs=converted_inputs,
         intermediate_calculations=intermediate,
         final_answer=final_ans,
         assumptions=assumptions,
-        checks=checks
+        checks=checks,
     )
 
 
@@ -578,7 +834,6 @@ def calculate_quantity_discount(
         checks=checks
     )
 
-
 # =====================================================================
 # 3. Safety Stock & Reorder Point: calculate_rop()
 # =====================================================================
@@ -591,20 +846,28 @@ def calculate_rop(
     std_lead_time: float = 0.0,
     time_unit: str = "days",
     order_quantity: Optional[float] = None,
-    demand: Optional[float] = None
+    demand: Optional[float] = None,
+    demand_time_unit: Optional[str] = None,
+    lead_time_unit: Optional[str] = None,
+    days_per_week: float = 7.0,
+    days_per_month: float = 30.0,
+    days_per_year: float = 365.0,
 ) -> SafetyStockROPResult:
     """
-    Calculates Safety Stock (SS) and Reorder Point (ROP) across 4 uncertainty regimes:
+    Calculates Safety Stock (SS) and Reorder Point (ROP) with consistent time units
+    across all 4 uncertainty regimes:
     1. Constant demand and constant lead time (std_demand == 0, std_lead_time == 0)
-    2. Variable demand and constant lead time (std_demand > 0, std_lead_time == 0)
-    3. Constant demand and variable lead time (std_demand == 0, std_lead_time > 0)
+    2. Variable demand and constant lead time (std_demand > 0, std_lead_time == 0):
+       sigma_LT = sigma_d * sqrt(L)
+    3. Constant demand and variable lead time (std_demand == 0, std_lead_time > 0):
+       sigma_LT = d * sigma_L
     4. Variable demand and variable lead time (std_demand > 0, std_lead_time > 0):
        sigma_LT = sqrt(L * sigma_d^2 + d^2 * sigma_L^2)
        SS = z * sigma_LT
        ROP = d * L + SS
 
-    Validates inputs, returns structured results with intermediate calculations,
-    final answer, assumptions, and domain verification. Never invents missing numerical inputs.
+    Automatically converts lead_time and std_lead_time into demand_time_unit when units differ.
+    Never invents missing numerical inputs.
     """
     assumptions: List[str] = []
 
@@ -628,25 +891,65 @@ def calculate_rop(
     if std_lead_time < 0:
         raise ValueError(f"Standard deviation of lead time cannot be negative, got {std_lead_time}")
 
-    # Determine uncertainty regime
-    if std_demand > 0 and std_lead_time > 0:
+    # Harmonize time units so demand, sigma_d, lead_time, and sigma_L share one consistent unit
+    d_unit = normalize_rop_time_unit(demand_time_unit if demand_time_unit is not None else time_unit)
+    lt_unit = normalize_rop_time_unit(lead_time_unit if lead_time_unit is not None else d_unit)
+
+    lt_factor = get_time_unit_conversion_factor(
+        from_unit=lt_unit,
+        to_unit=d_unit,
+        days_per_week=days_per_week,
+        days_per_month=days_per_month,
+        days_per_year=days_per_year,
+    )
+    lt_converted = float(lead_time) * lt_factor
+    std_lt_converted = float(std_lead_time) * lt_factor
+
+    if lt_unit != d_unit:
+        assumptions.append(
+            f"Harmonized lead time from {lt_unit} to {d_unit} (factor = {lt_factor:.6g}, "
+            f"using {days_per_week:g} days/week, {days_per_month:g} days/month, {days_per_year:g} days/year): "
+            f"L = {lead_time:g} {lt_unit} -> {lt_converted:.4g} {d_unit}, "
+            f"sigma_L = {std_lead_time:g} {lt_unit} -> {std_lt_converted:.4g} {d_unit}."
+        )
+    else:
+        assumptions.append(
+            f"Demand and lead time are already in consistent time units ({d_unit}); no unit conversion required."
+        )
+
+    # Determine uncertainty regime using harmonized parameters
+    demand_var_component = lt_converted * (std_demand ** 2)
+    lead_time_var_component = (d_val ** 2) * (std_lt_converted ** 2)
+
+    if std_demand > 0 and std_lt_converted > 0:
         uncertainty_type = "Variable Demand and Variable Lead Time"
-        sigma_lt = math.sqrt((lead_time * (std_demand ** 2)) + ((d_val ** 2) * (std_lead_time ** 2)))
+        sigma_lt = math.sqrt(demand_var_component + lead_time_var_component)
+        formula_used = "sigma_LT = sqrt(L * sigma_d^2 + d^2 * sigma_L^2); SS = Z * sigma_LT; ROP = d * L + SS"
         assumptions.append("Demand per period and replenishment lead time are mutually independent random variables.")
-    elif std_demand > 0 and std_lead_time == 0:
+    elif std_demand > 0 and std_lt_converted == 0:
         uncertainty_type = "Variable Demand and Constant Lead Time"
-        sigma_lt = std_demand * math.sqrt(lead_time)
-        assumptions.append("Lead time is constant and deterministic.")
-    elif std_demand == 0 and std_lead_time > 0:
+        sigma_lt = std_demand * math.sqrt(lt_converted)
+        formula_used = "sigma_LT = sigma_d * sqrt(L); SS = Z * sigma_LT; ROP = d * L + SS"
+        assumptions.append("Lead time is constant and deterministic (sigma_L = 0).")
+    elif std_demand == 0 and std_lt_converted > 0:
         uncertainty_type = "Constant Demand and Variable Lead Time"
-        sigma_lt = d_val * std_lead_time
-        assumptions.append("Demand per period is constant and deterministic.")
+        sigma_lt = d_val * std_lt_converted
+        formula_used = "sigma_LT = d * sigma_L; SS = Z * sigma_LT; ROP = d * L + SS"
+        assumptions.append("Demand per period is constant and deterministic (sigma_d = 0).")
     else:
         uncertainty_type = "Constant Demand and Constant Lead Time"
         sigma_lt = 0.0
+        formula_used = "sigma_LT = 0; SS = 0; ROP = d * L"
         assumptions.append("Both demand and lead time are constant and deterministic (zero safety stock required).")
 
-    ltd_mean = d_val * lead_time
+    assumptions.append(
+        "Lead-time demand is approximately Normally distributed with independent, identically distributed period demands."
+    )
+    assumptions.append(
+        "Continuous review (s, Q) inventory control with perpetual stock tracking; Cycle Service Level (Type 1) measures probability of no stockout per cycle."
+    )
+
+    ltd_mean = d_val * lt_converted
     z_score = normal_ppf(sl_val)
     safety_stock = z_score * sigma_lt
     reorder_point = ltd_mean + safety_stock
@@ -661,6 +964,11 @@ def calculate_rop(
             fill_rate = max(0.0, min(1.0, 1.0 - (expected_shortage / order_quantity)))
 
     checks: List[VerificationCheck] = [
+        VerificationCheck(
+            "Time-Unit Consistency",
+            True,
+            f"All parameters aligned to '{d_unit}' (L = {lt_converted:.4g} {d_unit}, sigma_L = {std_lt_converted:.4g} {d_unit})."
+        ),
         VerificationCheck("Service Level Validity", True, f"Service level {sl_val*100:.1f}% maps to Z-score = {z_score:.4f}"),
         VerificationCheck(
             "Safety Stock Non-Negativity",
@@ -671,15 +979,43 @@ def calculate_rop(
             "ROP Floor Condition",
             reorder_point >= ltd_mean if sl_val >= 0.5 else True,
             f"ROP ({reorder_point:.1f}) covers expected lead-time consumption ({ltd_mean:.1f})"
-        )
+        ),
     ]
+
+    original_inputs: Dict[str, Any] = {
+        "mean_demand": float(d_val),
+        "std_demand": float(std_demand),
+        "demand_time_unit": d_unit,
+        "lead_time": float(lead_time),
+        "std_lead_time": float(std_lead_time),
+        "lead_time_unit": lt_unit,
+        "service_level": float(sl_val),
+        "days_per_week": float(days_per_week),
+        "days_per_month": float(days_per_month),
+        "days_per_year": float(days_per_year),
+    }
+
+    converted_inputs: Dict[str, Any] = {
+        "common_time_unit": d_unit,
+        "mean_demand_per_unit": float(d_val),
+        "std_demand_per_unit": float(std_demand),
+        "lead_time_in_common_unit": lt_converted,
+        "std_lead_time_in_common_unit": std_lt_converted,
+        "lead_time_conversion_factor": lt_factor,
+    }
 
     intermediate = {
         "mean_lead_time_demand": ltd_mean,
+        "demand_variance_component": demand_var_component,
+        "lead_time_variance_component": lead_time_var_component,
+        "total_lead_time_demand_variance": demand_var_component + lead_time_var_component,
         "sigma_LT": sigma_lt,
         "z_score": z_score,
         "stockout_risk_percentage": stockout_risk,
-        "uncertainty_type": uncertainty_type
+        "uncertainty_type": uncertainty_type,
+        "formula_used": formula_used,
+        "original_inputs": original_inputs,
+        "converted_inputs": converted_inputs,
     }
     if expected_shortage is not None:
         intermediate["expected_shortage_per_cycle"] = expected_shortage
@@ -689,16 +1025,17 @@ def calculate_rop(
     final_ans = {
         "safety_stock": safety_stock,
         "reorder_point": reorder_point,
-        "cycle_service_level": sl_val
+        "cycle_service_level": sl_val,
+        "z_score": z_score,
     }
 
     return SafetyStockROPResult(
-        mean_demand_per_period=d_val,
-        std_demand_per_period=std_demand,
-        mean_lead_time=lead_time,
-        std_lead_time=std_lead_time,
+        mean_demand_per_period=float(d_val),
+        std_demand_per_period=float(std_demand),
+        mean_lead_time=lt_converted,
+        std_lead_time=std_lt_converted,
         service_level=sl_val,
-        time_unit=time_unit,
+        time_unit=d_unit,
         z_score=z_score,
         lead_time_demand_mean=ltd_mean,
         lead_time_demand_std=sigma_lt,
@@ -709,10 +1046,15 @@ def calculate_rop(
         order_quantity=order_quantity,
         expected_shortage_per_cycle=expected_shortage,
         fill_rate=fill_rate,
+        demand_time_unit=d_unit,
+        lead_time_unit=lt_unit,
+        formula_used=formula_used,
+        original_inputs=original_inputs,
+        converted_inputs=converted_inputs,
         intermediate_calculations=intermediate,
         final_answer=final_ans,
         assumptions=assumptions,
-        checks=checks
+        checks=checks,
     )
 
 
@@ -850,7 +1192,6 @@ def calculate_periodic_review(
         assumptions=assumptions,
         checks=checks
     )
-
 
 # Backward-compatible alias
 calculate_fixed_period_review = calculate_periodic_review
@@ -1041,4 +1382,461 @@ def calculate_newsvendor(
         final_answer=final_ans,
         assumptions=assumptions,
         checks=checks
+    )
+
+
+# =====================================================================
+# 6. Multicriteria Inventory Classification (ABC): calculate_multicriteria_abc()
+# =====================================================================
+
+MCIC_CRITERIA_METADATA: Dict[str, Dict[str, str]] = {
+    "annual_dollar_usage": {
+        "label": "Annual Dollar Usage ($)",
+        "default_direction": "benefit",
+        "description": "Annual Demand × Unit Cost (financial consumption impact)",
+    },
+    "lead_time": {
+        "label": "Lead Time (days)",
+        "default_direction": "benefit",
+        "description": "Replenishment lead time (longer lead time increases supply risk)",
+    },
+    "item_criticality": {
+        "label": "Item Criticality",
+        "default_direction": "benefit",
+        "description": "Operational criticality rating (e.g., 1-10 scale; higher = more critical)",
+    },
+    "demand_variability": {
+        "label": "Demand Variability",
+        "default_direction": "benefit",
+        "description": "Demand uncertainty (e.g., CV or std dev; higher = harder to forecast)",
+    },
+    "annual_demand": {
+        "label": "Annual Demand (units)",
+        "default_direction": "benefit",
+        "description": "Total annual unit demand volume",
+    },
+    "unit_cost": {
+        "label": "Unit Cost ($)",
+        "default_direction": "benefit",
+        "description": "Purchase or production cost per unit",
+    },
+}
+
+_MCIC_ITEM_FIELD_ALIASES: Dict[str, List[str]] = {
+    "sku": ["sku", "SKU", "item", "Item", "Item Number", "item_number", "item_id", "Item ID", "Product", "product"],
+    "annual_demand": ["annual_demand", "Annual Demand", "demand", "Demand", "annual_usage", "Annual Usage"],
+    "unit_cost": ["unit_cost", "Unit Cost", "Unit Cost ($)", "unit_price", "Unit Price", "cost", "Cost"],
+    "lead_time": ["lead_time", "Lead Time", "Lead Time (days)", "lead_time_days", "Lead Time Days"],
+    "item_criticality": ["item_criticality", "Item Criticality", "criticality", "Criticality", "Criticality Score"],
+    "demand_variability": ["demand_variability", "Demand Variability", "variability", "Variability", "Demand CV", "cv"],
+}
+
+
+def get_sample_multicriteria_data() -> List[Dict[str, Any]]:
+    """Returns a realistic 12-SKU sample inventory dataset for Multicriteria ABC Classification."""
+    return [
+        {"SKU": "SKU-101", "Annual Demand": 5000, "Unit Cost": 45.00, "Lead Time": 21, "Item Criticality": 9, "Demand Variability": 0.42},
+        {"SKU": "SKU-102", "Annual Demand": 3200, "Unit Cost": 60.00, "Lead Time": 18, "Item Criticality": 10, "Demand Variability": 0.35},
+        {"SKU": "SKU-103", "Annual Demand": 4200, "Unit Cost": 32.00, "Lead Time": 14, "Item Criticality": 8, "Demand Variability": 0.38},
+        {"SKU": "SKU-104", "Annual Demand": 1800, "Unit Cost": 50.00, "Lead Time": 25, "Item Criticality": 9, "Demand Variability": 0.45},
+        {"SKU": "SKU-105", "Annual Demand": 2500, "Unit Cost": 22.00, "Lead Time": 10, "Item Criticality": 7, "Demand Variability": 0.28},
+        {"SKU": "SKU-106", "Annual Demand": 3100, "Unit Cost": 15.00, "Lead Time": 12, "Item Criticality": 6, "Demand Variability": 0.30},
+        {"SKU": "SKU-107", "Annual Demand": 1500, "Unit Cost": 28.00, "Lead Time": 15, "Item Criticality": 6, "Demand Variability": 0.25},
+        {"SKU": "SKU-108", "Annual Demand": 1200, "Unit Cost": 18.00, "Lead Time": 8, "Item Criticality": 5, "Demand Variability": 0.22},
+        {"SKU": "SKU-109", "Annual Demand": 900, "Unit Cost": 12.00, "Lead Time": 7, "Item Criticality": 4, "Demand Variability": 0.18},
+        {"SKU": "SKU-110", "Annual Demand": 2200, "Unit Cost": 4.50, "Lead Time": 5, "Item Criticality": 3, "Demand Variability": 0.15},
+        {"SKU": "SKU-111", "Annual Demand": 600, "Unit Cost": 8.00, "Lead Time": 4, "Item Criticality": 2, "Demand Variability": 0.12},
+        {"SKU": "SKU-112", "Annual Demand": 400, "Unit Cost": 3.00, "Lead Time": 3, "Item Criticality": 1, "Demand Variability": 0.08},
+    ]
+
+
+def _extract_item_field(raw: Dict[str, Any], canonical: str, idx: int) -> Any:
+    """Extracts a canonical field from an item dictionary using supported aliases."""
+    lower_map = {str(k).strip().lower(): v for k, v in raw.items()}
+    for alias in _MCIC_ITEM_FIELD_ALIASES[canonical]:
+        if alias in raw and raw[alias] is not None and str(raw[alias]).strip() != "":
+            return raw[alias]
+        low = alias.lower()
+        if low in lower_map and lower_map[low] is not None and str(lower_map[low]).strip() != "":
+            return lower_map[low]
+    raise ValueError(f"Item at row {idx + 1} is missing required field '{canonical}'.")
+
+
+def _parse_numeric_value(val: Any, field_name: str, sku: str) -> float:
+    """Parses numeric value stripping currency signs/commas; raises clear ValueError on failure."""
+    if isinstance(val, (int, float)):
+        fval = float(val)
+    else:
+        cleaned = str(val).replace("$", "").replace(",", "").strip()
+        try:
+            fval = float(cleaned)
+        except ValueError:
+            raise ValueError(f"SKU '{sku}' has non-numeric value '{val}' for '{field_name}'.")
+    if math.isnan(fval) or math.isinf(fval):
+        raise ValueError(f"SKU '{sku}' has invalid NaN/Inf value for '{field_name}'.")
+    return fval
+
+
+def calculate_multicriteria_abc(
+    items: Optional[List[Dict[str, Any]]] = None,
+    weights: Optional[Dict[str, float]] = None,
+    criteria_directions: Optional[Dict[str, str]] = None,
+    threshold_method: str = "score",
+    class_a_threshold: Optional[float] = None,
+    class_b_threshold: Optional[float] = None,
+) -> MulticriteriaABCResult:
+    """
+    Deterministic Multicriteria Inventory Classification (ABC) using Min-Max Normalization
+    and Weighted Additive Scoring (Simple Additive Weighting):
+        1. Annual Dollar Usage_i = Annual Demand_i * Unit Cost_i
+        2. Min-Max Normalization:
+           - Benefit criterion: x'_ij = (x_ij - min_j) / (max_j - min_j)
+           - Cost criterion:    x'_ij = (max_j - x_ij) / (max_j - min_j)
+           - Zero-range (max_j == min_j): x'_ij = 0.0 (avoids division by zero)
+        3. Weighted Score: S_i = sum_j (w_j * x'_ij), with sum(w_j) = 1.0 (100%)
+        4. Rank items descending by S_i and assign ABC classes via adjustable thresholds.
+
+    Never invents missing SKU numerical inputs. Strictly validates that weights total 100%.
+    """
+    if not items or len(items) == 0:
+        raise ValueError("Missing required input: 'items' must be a non-empty list of SKU dictionaries.")
+
+    # Resolve weights (default weights if omitted)
+    used_default_weights = False
+    if weights is None or len(weights) == 0:
+        weights = {
+            "annual_dollar_usage": 40.0,
+            "lead_time": 20.0,
+            "item_criticality": 25.0,
+            "demand_variability": 15.0,
+        }
+        used_default_weights = True
+
+    # Normalize criterion names in weights
+    canonical_weights_raw: Dict[str, float] = {}
+    for k, v in weights.items():
+        ck = str(k).strip().lower().replace(" ", "_").replace("($)", "").replace("(days)", "").strip("_")
+        if ck not in MCIC_CRITERIA_METADATA:
+            raise ValueError(
+                f"Unsupported criterion '{k}'. Supported criteria: {list(MCIC_CRITERIA_METADATA.keys())}"
+            )
+        fv = float(v)
+        if fv < 0:
+            raise ValueError(f"Weight for '{ck}' cannot be negative, got {fv}")
+        canonical_weights_raw[ck] = fv
+
+    selected_criteria = [c for c, w in canonical_weights_raw.items() if w > 0]
+    if not selected_criteria:
+        raise ValueError("At least one criterion must have a strictly positive weight.")
+
+    weight_sum = sum(canonical_weights_raw.values())
+    if abs(weight_sum - 100.0) <= 0.01:
+        weights_pct = {c: canonical_weights_raw[c] for c in selected_criteria}
+        weights_dec = {c: canonical_weights_raw[c] / 100.0 for c in selected_criteria}
+    elif abs(weight_sum - 1.0) <= 1e-4:
+        weights_dec = {c: canonical_weights_raw[c] for c in selected_criteria}
+        weights_pct = {c: canonical_weights_raw[c] * 100.0 for c in selected_criteria}
+    else:
+        raise ValueError(
+            f"Selected criteria weights must total 100% (or 1.0 in decimal form), got {weight_sum:.2f}."
+        )
+
+    # Resolve criteria directions (benefit vs cost)
+    resolved_directions: Dict[str, str] = {}
+    raw_dir_map = {str(k).strip().lower().replace(" ", "_"): str(v).strip().lower() for k, v in (criteria_directions or {}).items()}
+    for c in selected_criteria:
+        d = raw_dir_map.get(c, MCIC_CRITERIA_METADATA[c]["default_direction"])
+        if d not in ("benefit", "cost"):
+            raise ValueError(f"Direction for '{c}' must be 'benefit' or 'cost', got '{d}'.")
+        resolved_directions[c] = d
+
+    # Validate threshold method & adjustable cutoffs
+    norm_method = str(threshold_method).strip().lower()
+    if norm_method == "score":
+        a_thr = 0.70 if class_a_threshold is None else float(class_a_threshold)
+        b_thr = 0.40 if class_b_threshold is None else float(class_b_threshold)
+        if not (0.0 < b_thr < a_thr <= 1.0):
+            raise ValueError(
+                f"For 'score' thresholds, require 0 < Class B ({b_thr}) < Class A ({a_thr}) <= 1.0."
+            )
+    elif norm_method in ("cumulative_score_pct", "top_sku_pct"):
+        default_a = 70.0 if norm_method == "cumulative_score_pct" else 20.0
+        default_b = 90.0 if norm_method == "cumulative_score_pct" else 50.0
+        a_thr = default_a if class_a_threshold is None else float(class_a_threshold)
+        b_thr = default_b if class_b_threshold is None else float(class_b_threshold)
+        if not (0.0 < a_thr < b_thr <= 100.0):
+            raise ValueError(
+                f"For '{norm_method}' thresholds, require 0 < Class A ({a_thr}%) < Class B ({b_thr}%) <= 100%."
+            )
+    else:
+        raise ValueError(
+            f"Unsupported threshold_method '{threshold_method}'. Choose 'score', 'cumulative_score_pct', or 'top_sku_pct'."
+        )
+
+    # Parse & validate every SKU record
+    parsed_records: List[Dict[str, Any]] = []
+    seen_skus = set()
+    duplicate_skus = 0
+    for idx, raw_item in enumerate(items):
+        sku = str(_extract_item_field(raw_item, "sku", idx)).strip()
+        if sku in seen_skus:
+            duplicate_skus += 1
+        seen_skus.add(sku)
+
+        ann_demand = _parse_numeric_value(_extract_item_field(raw_item, "annual_demand", idx), "annual_demand", sku)
+        unit_cost = _parse_numeric_value(_extract_item_field(raw_item, "unit_cost", idx), "unit_cost", sku)
+        lead_time = _parse_numeric_value(_extract_item_field(raw_item, "lead_time", idx), "lead_time", sku)
+        criticality = _parse_numeric_value(_extract_item_field(raw_item, "item_criticality", idx), "item_criticality", sku)
+        variability = _parse_numeric_value(_extract_item_field(raw_item, "demand_variability", idx), "demand_variability", sku)
+
+        if ann_demand < 0:
+            raise ValueError(f"SKU '{sku}' annual_demand cannot be negative, got {ann_demand}")
+        if unit_cost < 0:
+            raise ValueError(f"SKU '{sku}' unit_cost cannot be negative, got {unit_cost}")
+        if lead_time < 0:
+            raise ValueError(f"SKU '{sku}' lead_time cannot be negative, got {lead_time}")
+        if criticality < 0:
+            raise ValueError(f"SKU '{sku}' item_criticality cannot be negative, got {criticality}")
+        if variability < 0:
+            raise ValueError(f"SKU '{sku}' demand_variability cannot be negative, got {variability}")
+
+        adu = ann_demand * unit_cost
+        parsed_records.append({
+            "sku": sku,
+            "annual_demand": ann_demand,
+            "unit_cost": unit_cost,
+            "annual_dollar_usage": adu,
+            "lead_time": lead_time,
+            "item_criticality": criticality,
+            "demand_variability": variability,
+        })
+
+    # Min-Max Normalization per selected criterion
+    normalization_stats: Dict[str, Dict[str, Any]] = {}
+    zero_range_criteria: List[str] = []
+    for c in selected_criteria:
+        vals = [r[c] for r in parsed_records]
+        min_v = min(vals)
+        max_v = max(vals)
+        rng = max_v - min_v
+        is_zero_rng = (rng == 0.0)
+        if is_zero_rng:
+            zero_range_criteria.append(c)
+        normalization_stats[c] = {
+            "label": MCIC_CRITERIA_METADATA[c]["label"],
+            "min": min_v,
+            "max": max_v,
+            "range": rng,
+            "direction": resolved_directions[c],
+            "zero_range": is_zero_rng,
+            "weight_pct": weights_pct[c],
+        }
+
+    # Build item results with normalized values & weighted scores
+    item_results: List[MulticriteriaItemResult] = []
+    all_norms_in_bounds = True
+    all_scores_in_bounds = True
+
+    for r in parsed_records:
+        norm_map: Dict[str, float] = {}
+        contrib_map: Dict[str, float] = {}
+        total_score = 0.0
+        for c in selected_criteria:
+            st_c = normalization_stats[c]
+            if st_c["zero_range"]:
+                n_val = 0.0
+            elif st_c["direction"] == "benefit":
+                n_val = (r[c] - st_c["min"]) / st_c["range"]
+            else:
+                n_val = (st_c["max"] - r[c]) / st_c["range"]
+
+            if not (-1e-9 <= n_val <= 1.0 + 1e-9):
+                all_norms_in_bounds = False
+            n_val = max(0.0, min(1.0, n_val))
+            w_contrib = weights_dec[c] * n_val
+            norm_map[c] = n_val
+            contrib_map[c] = w_contrib
+            total_score += w_contrib
+
+        if not (-1e-9 <= total_score <= 1.0 + 1e-9):
+            all_scores_in_bounds = False
+        total_score = max(0.0, min(1.0, total_score))
+
+        item_results.append(
+            MulticriteriaItemResult(
+                sku=r["sku"],
+                annual_demand=r["annual_demand"],
+                unit_cost=r["unit_cost"],
+                annual_dollar_usage=r["annual_dollar_usage"],
+                lead_time=r["lead_time"],
+                item_criticality=r["item_criticality"],
+                demand_variability=r["demand_variability"],
+                normalized_values=norm_map,
+                weighted_contributions=contrib_map,
+                weighted_score=total_score,
+            )
+        )
+
+    # Sort descending by weighted score, tie-break by annual dollar usage descending, then SKU ascending
+    item_results.sort(key=lambda x: (-round(x.weighted_score, 10), -x.annual_dollar_usage, x.sku))
+
+    total_items = len(item_results)
+    total_adu = sum(x.annual_dollar_usage for x in item_results)
+    total_weighted_score = sum(x.weighted_score for x in item_results)
+
+    # Assign ranks, cumulative percentages, and ABC classes
+    running_score = 0.0
+    running_adu = 0.0
+    for idx, itm in enumerate(item_results, start=1):
+        itm.rank = idx
+        prev_score_pct = (running_score / total_weighted_score * 100.0) if total_weighted_score > 0 else 0.0
+        running_score += itm.weighted_score
+        running_adu += itm.annual_dollar_usage
+        itm.cumulative_score_pct = (running_score / total_weighted_score * 100.0) if total_weighted_score > 0 else (idx / total_items * 100.0)
+        itm.cumulative_dollar_usage_pct = (running_adu / total_adu * 100.0) if total_adu > 0 else 0.0
+
+        if norm_method == "score":
+            if itm.weighted_score >= a_thr - 1e-12:
+                itm.abc_class = "A"
+            elif itm.weighted_score >= b_thr - 1e-12:
+                itm.abc_class = "B"
+            else:
+                itm.abc_class = "C"
+        elif norm_method == "cumulative_score_pct":
+            if prev_score_pct < a_thr or itm.cumulative_score_pct <= a_thr:
+                itm.abc_class = "A"
+            elif prev_score_pct < b_thr or itm.cumulative_score_pct <= b_thr:
+                itm.abc_class = "B"
+            else:
+                itm.abc_class = "C"
+        else:  # top_sku_pct
+            rank_pct = (idx / total_items) * 100.0
+            if rank_pct <= a_thr + 1e-9 or idx == 1 and (100.0 / total_items) > a_thr and a_thr > 0:
+                if rank_pct <= a_thr + 1e-9:
+                    itm.abc_class = "A"
+                elif rank_pct <= b_thr + 1e-9:
+                    itm.abc_class = "B"
+                else:
+                    itm.abc_class = "C"
+            elif rank_pct <= b_thr + 1e-9:
+                itm.abc_class = "B"
+            else:
+                itm.abc_class = "C"
+
+    # Build ABC summary
+    class_summary: Dict[str, Dict[str, Any]] = {}
+    for cls in ("A", "B", "C"):
+        sub = [x for x in item_results if x.abc_class == cls]
+        cnt = len(sub)
+        cls_adu = sum(x.annual_dollar_usage for x in sub)
+        avg_sc = (sum(x.weighted_score for x in sub) / cnt) if cnt > 0 else 0.0
+        class_summary[cls] = {
+            "count": cnt,
+            "pct_items": (cnt / total_items * 100.0) if total_items > 0 else 0.0,
+            "total_dollar_usage": cls_adu,
+            "pct_dollar_usage": (cls_adu / total_adu * 100.0) if total_adu > 0 else 0.0,
+            "avg_score": avg_sc,
+        }
+
+    # Assumptions
+    assumptions: List[str] = [
+        "Annual Dollar Usage is computed deterministically as Annual Demand × Unit Cost.",
+        "Criteria are scaled to [0, 1] using linear Min-Max normalization respecting each criterion's benefit (higher = higher score) or cost (lower = higher score) direction.",
+        "Weighted Inventory Score assumes additive preference independence across selected criteria (Simple Additive Weighting).",
+        "Criteria values represent a consistent planning snapshot; extreme outliers can compress min-max normalized scores of remaining items.",
+    ]
+    if used_default_weights:
+        assumptions.append(
+            "Default criteria weights applied: Annual Dollar Usage 40%, Lead Time 20%, Item Criticality 25%, Demand Variability 15%."
+        )
+    if zero_range_criteria:
+        assumptions.append(
+            f"Zero-range handling applied to constant criteria ({', '.join(zero_range_criteria)}): "
+            "all normalized values set to 0.0 to avoid division by zero while preserving relative item rankings."
+        )
+    if norm_method == "score":
+        assumptions.append(
+            f"ABC classes assigned via weighted score cutoffs: Class A >= {a_thr:.2f}, Class B >= {b_thr:.2f}, Class C < {b_thr:.2f}."
+        )
+    elif norm_method == "cumulative_score_pct":
+        assumptions.append(
+            f"ABC classes assigned via cumulative weighted score % cutoffs: Class A <= {a_thr:.1f}%, Class B <= {b_thr:.1f}%, Class C > {b_thr:.1f}%."
+        )
+    else:
+        assumptions.append(
+            f"ABC classes assigned via top-SKU rank percentiles: Top {a_thr:.1f}% -> Class A, up to {b_thr:.1f}% -> Class B, remaining -> Class C."
+        )
+
+    # Verification Checks
+    checks: List[VerificationCheck] = [
+        VerificationCheck(
+            "Weight Sum Validation",
+            abs(sum(weights_pct.values()) - 100.0) <= 0.01,
+            f"Selected criteria weights total {sum(weights_pct.values()):.2f}% (100% required)."
+        ),
+        VerificationCheck(
+            "Complete SKU Coverage",
+            sum(class_summary[c]["count"] for c in ("A", "B", "C")) == total_items,
+            f"All {total_items} SKUs ranked and assigned to A ({class_summary['A']['count']}), B ({class_summary['B']['count']}), or C ({class_summary['C']['count']})."
+        ),
+        VerificationCheck(
+            "SKU Uniqueness Audit",
+            duplicate_skus == 0,
+            "All SKU identifiers are unique." if duplicate_skus == 0 else f"Detected {duplicate_skus} duplicate SKU identifier(s).",
+            severity="INFO" if duplicate_skus == 0 else "WARNING",
+        ),
+        VerificationCheck(
+            "Annual Dollar Usage Integrity",
+            all(abs(x.annual_dollar_usage - (x.annual_demand * x.unit_cost)) < 1e-6 for x in item_results),
+            f"Total Annual Dollar Usage = ${total_adu:,.2f} verified as sum(Annual Demand × Unit Cost)."
+        ),
+        VerificationCheck(
+            "Min-Max Normalization Bounds",
+            all_norms_in_bounds,
+            "All normalized values strictly reside in [0.0, 1.0]"
+            + (f"; zero-range safely handled for {zero_range_criteria}." if zero_range_criteria else ".")
+        ),
+        VerificationCheck(
+            "Weighted Score Bounds",
+            all_scores_in_bounds,
+            f"All weighted inventory scores reside in [0.0, 1.0] (range: {item_results[-1].weighted_score:.4f} to {item_results[0].weighted_score:.4f})."
+        ),
+    ]
+
+    intermediate = {
+        "normalization_stats": normalization_stats,
+        "weights_pct": weights_pct,
+        "criteria_directions": resolved_directions,
+        "zero_range_criteria": zero_range_criteria,
+        "total_weighted_score": total_weighted_score,
+        "total_annual_dollar_usage": total_adu,
+    }
+
+    final_ans = {
+        "total_skus": total_items,
+        "class_a_count": class_summary["A"]["count"],
+        "class_b_count": class_summary["B"]["count"],
+        "class_c_count": class_summary["C"]["count"],
+        "top_priority_sku": item_results[0].sku,
+        "top_priority_score": item_results[0].weighted_score,
+        "total_annual_dollar_usage": total_adu,
+    }
+
+    return MulticriteriaABCResult(
+        items=item_results,
+        selected_criteria=selected_criteria,
+        weights=weights_dec,
+        weights_pct=weights_pct,
+        criteria_directions=resolved_directions,
+        normalization_stats=normalization_stats,
+        threshold_method=norm_method,
+        class_a_threshold=a_thr,
+        class_b_threshold=b_thr,
+        class_summary=class_summary,
+        total_items=total_items,
+        total_annual_dollar_usage=total_adu,
+        intermediate_calculations=intermediate,
+        final_answer=final_ans,
+        assumptions=assumptions,
+        checks=checks,
     )

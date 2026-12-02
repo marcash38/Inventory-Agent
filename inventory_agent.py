@@ -21,11 +21,15 @@ from inventory_tools import (
     calculate_safety_stock_rop,
     calculate_fixed_period_review,
     calculate_newsvendor,
+    calculate_multicriteria_abc,
+    get_sample_multicriteria_data,
+    MCIC_CRITERIA_METADATA,
     EOQResult,
     QuantityDiscountResult,
     SafetyStockROPResult,
     FixedPeriodReviewResult,
     NewsvendorResult,
+    MulticriteriaABCResult,
     VerificationCheck
 )
 
@@ -36,6 +40,7 @@ class InventoryModelType(str, Enum):
     SAFETY_STOCK_ROP = "Safety Stock & Reorder Point (Continuous Review)"
     FIXED_PERIOD_REVIEW = "Fixed-Period Review (Periodic Review Order-Up-To)"
     NEWSVENDOR = "Newsvendor Model (Single-Period Decision)"
+    MULTICRITERIA_CLASSIFICATION = "Multicriteria Inventory Classification (ABC)"
 
 
 @dataclass
@@ -93,6 +98,239 @@ class AgentResponse:
     execution_pipeline_trace: List[str]
 
 
+def build_top_sku_step_by_step_derivation(res: MulticriteriaABCResult) -> Dict[str, Any]:
+    """
+    Dynamically constructs a transparent, step-by-step numerical calculation for the
+    highest-priority (Rank #1) SKU using the actual calculated dataset values (never hardcoded).
+    Returns structured criterion rows, plain-text derivation, LaTeX equations, and Markdown text.
+    """
+    top = res.items[0]
+    raw_value_map = {
+        "annual_dollar_usage": top.annual_dollar_usage,
+        "lead_time": top.lead_time,
+        "item_criticality": top.item_criticality,
+        "demand_variability": top.demand_variability,
+        "annual_demand": top.annual_demand,
+        "unit_cost": top.unit_cost,
+    }
+
+    steps_rows: List[Dict[str, Any]] = []
+    plain_norm_lines: List[str] = []
+    plain_weight_lines: List[str] = []
+    latex_norm_lines: List[str] = []
+    sum_terms_latex: List[str] = []
+    sum_terms_plain: List[str] = []
+
+    def _fmt_num(val: float) -> str:
+        if abs(val) >= 100.0:
+            return f"{val:,.0f}" if float(val).is_integer() else f"{val:,.2f}"
+        return f"{val:g}"
+
+    def _escape_latex_text(text: str) -> str:
+        """Escapes LaTeX/KaTeX special characters inside \\text{...} blocks."""
+        out = str(text)
+        for ch, repl in (
+            ("\\", r"\textbackslash "),
+            ("$", r"\$"),
+            ("%", r"\%"),
+            ("&", r"\&"),
+            ("#", r"\#"),
+            ("_", r"\_"),
+            ("{", r"\{"),
+            ("}", r"\}"),
+        ):
+            out = out.replace(ch, repl)
+        return out
+
+    sku_tex = _escape_latex_text(top.sku)
+
+    for c_key in res.selected_criteria:
+        st_c = res.normalization_stats[c_key]
+        label = st_c["label"]
+        label_tex = _escape_latex_text(label)
+        direction = st_c["direction"]
+        raw_val = raw_value_map[c_key]
+        min_v = st_c["min"]
+        max_v = st_c["max"]
+        rng = st_c["range"]
+        n_val = top.normalized_values[c_key]
+        w_dec = res.weights[c_key]
+        w_pct = res.weights_pct[c_key]
+        w_contrib = top.weighted_contributions[c_key]
+
+        raw_s, min_s, max_s, rng_s = _fmt_num(raw_val), _fmt_num(min_v), _fmt_num(max_v), _fmt_num(rng)
+        if st_c["zero_range"]:
+            formula_str = f"Range = 0 (min = max = {min_s}) -> 0.000000"
+            latex_line = rf"\text{{{label_tex}}}: \quad \max = \min = {min_s} \implies x' = 0.000000"
+        elif direction == "benefit":
+            num_s = _fmt_num(raw_val - min_v)
+            formula_str = f"({raw_s} - {min_s}) / ({max_s} - {min_s}) = {num_s} / {rng_s} = {n_val:.6f}"
+            latex_line = rf"\text{{{label_tex}}} \; (\text{{Benefit}}): \quad \frac{{{raw_s} - {min_s}}}{{{max_s} - {min_s}}} = \frac{{{num_s}}}{{{rng_s}}} = {n_val:.6f}"
+        else:
+            num_s = _fmt_num(max_v - raw_val)
+            formula_str = f"({max_s} - {raw_s}) / ({max_s} - {min_s}) = {num_s} / {rng_s} = {n_val:.6f}"
+            latex_line = rf"\text{{{label_tex}}} \; (\text{{Cost}}): \quad \frac{{{max_s} - {raw_s}}}{{{max_s} - {min_s}}} = \frac{{{num_s}}}{{{rng_s}}} = {n_val:.6f}"
+
+        steps_rows.append({
+            "Criterion": label,
+            "Direction": direction.title(),
+            "SKU Raw Value": raw_val,
+            "Dataset Min": min_v,
+            "Dataset Max": max_v,
+            "Normalization Calculation": formula_str,
+            "Normalized Value (x')": round(n_val, 6),
+            "Weight (w)": f"{w_pct:.1f}% ({w_dec:.2f})",
+            "Weighted Contribution (w × x')": round(w_contrib, 6),
+        })
+        plain_norm_lines.append(f"    - {label} ({direction}): {formula_str}")
+        plain_weight_lines.append(f"    - {label}: {w_dec:.2f} * {n_val:.6f} = {w_contrib:.6f}")
+        latex_norm_lines.append(latex_line)
+        sum_terms_latex.append(f"({w_dec:.2f} \\times {n_val:.6f})")
+        sum_terms_plain.append(f"{w_contrib:.6f}")
+
+    if res.threshold_method == "score":
+        threshold_explanation = (
+            f"Since Weighted Score ({top.weighted_score:.6f}) >= Class A threshold ({res.class_a_threshold:.2f}), "
+            f"{top.sku} is classified as Class {top.abc_class} (Rank #{top.rank} of {res.total_items})."
+        )
+    elif res.threshold_method == "cumulative_score_pct":
+        threshold_explanation = (
+            f"Cumulative weighted score share is {top.cumulative_score_pct:.2f}% (Class A cutoff <= {res.class_a_threshold:.1f}%), "
+            f"assigning {top.sku} to Class {top.abc_class} (Rank #{top.rank} of {res.total_items})."
+        )
+    else:
+        threshold_explanation = (
+            f"Rank #{top.rank} of {res.total_items} falls within the top {res.class_a_threshold:.1f}% SKU percentile, "
+            f"assigning {top.sku} to Class {top.abc_class}."
+        )
+
+    adu_latex = rf"\text{{ADU}}_{{\text{{{sku_tex}}}}} = {top.annual_demand:,.0f} \times \${top.unit_cost:,.2f} = \${top.annual_dollar_usage:,.2f}"
+    weighted_sum_latex = (
+        rf"S_{{\text{{{sku_tex}}}}} = "
+        + " + ".join(sum_terms_latex)
+        + f" = {top.weighted_score:.6f}"
+    )
+
+    plain_text = (
+        f"Step-by-Step Worked Calculation for Highest-Priority SKU ({top.sku}, Rank #{top.rank}):\n"
+        f"  Step 1 — Annual Dollar Usage:\n"
+        f"    ADU = {top.annual_demand:,.0f} units/yr * ${top.unit_cost:,.2f}/unit = ${top.annual_dollar_usage:,.2f}\n"
+        f"  Step 2 — Min-Max Normalization (Actual Dataset Min/Max):\n"
+        + "\n".join(plain_norm_lines) + "\n"
+        f"  Step 3 — Weighted Score Summation:\n"
+        + "\n".join(plain_weight_lines) + "\n"
+        f"    Total Weighted Score = {' + '.join(sum_terms_plain)} = {top.weighted_score:.6f}\n"
+        f"  Step 4 — ABC Classification Assignment:\n"
+        f"    {threshold_explanation}"
+    )
+
+    md_table_lines = [
+        "| Criterion | Direction | Raw Value | Min | Max | Normalized (x') | Weight | Weighted Contribution |",
+        "|:---|:---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in steps_rows:
+        norm_val_num = r["Normalized Value (x')"]
+        w_contrib_num = r["Weighted Contribution (w × x')"]
+        md_table_lines.append(
+            f"| {r['Criterion']} | {r['Direction']} | {_fmt_num(r['SKU Raw Value'])} | {_fmt_num(r['Dataset Min'])} | "
+            f"{_fmt_num(r['Dataset Max'])} | {norm_val_num:.6f} | {r['Weight (w)']} | {w_contrib_num:.6f} |"
+        )
+
+    markdown_text = (
+        f"## Step-by-Step Numerical Calculation for Highest-Priority SKU ({top.sku})\n\n"
+        f"1. **Annual Dollar Usage:** `{top.annual_demand:,.0f} units × ${top.unit_cost:,.2f} = ${top.annual_dollar_usage:,.2f}`\n"
+        f"2. **Min-Max Normalization & Weighted Score Breakdown:**\n\n"
+        + "\n".join(md_table_lines) + "\n\n"
+        f"3. **Total Weighted Score:** `{' + '.join(sum_terms_plain)} = {top.weighted_score:.6f}`\n"
+        f"4. **Final Classification:** {threshold_explanation}"
+    )
+
+    return {
+        "sku": top.sku,
+        "rank": top.rank,
+        "abc_class": top.abc_class,
+        "annual_demand": top.annual_demand,
+        "unit_cost": top.unit_cost,
+        "annual_dollar_usage": top.annual_dollar_usage,
+        "weighted_score": top.weighted_score,
+        "rows": steps_rows,
+        "adu_latex": adu_latex,
+        "norm_latex_list": latex_norm_lines,
+        "weighted_sum_latex": weighted_sum_latex,
+        "threshold_explanation": threshold_explanation,
+        "plain_text": plain_text,
+        "markdown": markdown_text,
+    }
+
+
+def generate_multicriteria_managerial_insights(res: MulticriteriaABCResult) -> List[str]:
+    """
+    Generates SKU-specific risk assessments, business justifications, and clearly labeled
+    inventory management recommendations (explicitly distinguishing heuristic service-level
+    management recommendations from mathematically optimized service levels).
+    """
+    items = res.items
+    cnt_a = res.class_summary["A"]["count"]
+    cnt_b = res.class_summary["B"]["count"]
+    cnt_c = res.class_summary["C"]["count"]
+    pct_adu_a = res.class_summary["A"]["pct_dollar_usage"]
+    pct_adu_b = res.class_summary["B"]["pct_dollar_usage"]
+    pct_adu_c = res.class_summary["C"]["pct_dollar_usage"]
+
+    class_a_skus = ", ".join([it.sku for it in items if it.abc_class == "A"]) or "None"
+    class_b_skus = ", ".join([it.sku for it in items if it.abc_class == "B"]) or "None"
+    class_c_skus = ", ".join([it.sku for it in items if it.abc_class == "C"]) or "None"
+
+    # Identify key SKU-specific operational & financial risk drivers dynamically
+    top_adu_sku = max(items, key=lambda x: x.annual_dollar_usage)
+    top_lt_sku = max(items, key=lambda x: x.lead_time)
+    top_crit_sku = max(items, key=lambda x: x.item_criticality)
+    top_var_sku = max(items, key=lambda x: x.demand_variability)
+
+    adu_share_top = (top_adu_sku.annual_dollar_usage / res.total_annual_dollar_usage * 100.0) if res.total_annual_dollar_usage > 0 else 0.0
+
+    insights: List[str] = [
+        (
+            f"**Portfolio Financial Concentration & Business Justification:** Class A represents {cnt_a} of {res.total_items} SKUs "
+            f"({res.class_summary['A']['pct_items']:.1f}%) while driving **${res.class_summary['A']['total_dollar_usage']:,.2f} ({pct_adu_a:.1f}%)** "
+            f"of Total Annual Dollar Usage (${res.total_annual_dollar_usage:,.2f}). Concentrating planning labor and working-capital controls "
+            f"on Class A ({class_a_skus}) maximizes ROI while preventing over-management of the {cnt_c} Class C items ({pct_adu_c:.1f}% ADU)."
+        ),
+        (
+            f"**SKU-Specific Financial Exposure Risk — `{top_adu_sku.sku}` (Rank #{top_adu_sku.rank}, Class {top_adu_sku.abc_class}):** "
+            f"Generates the highest Annual Dollar Usage at **${top_adu_sku.annual_dollar_usage:,.2f} ({adu_share_top:.1f}% of portfolio spend; "
+            f"{top_adu_sku.annual_demand:,.0f} units × ${top_adu_sku.unit_cost:,.2f})** with Lead Time {top_adu_sku.lead_time:g} days and Criticality {top_adu_sku.item_criticality:g}. "
+            f"Stockouts directly threaten revenue, while excess inventory ties up disproportionate working capital; prioritize tight EOQ lot sizing and weekly cycle audits."
+        ),
+        (
+            f"**SKU-Specific Supply & Volatility Risk — `{top_lt_sku.sku}` (Class {top_lt_sku.abc_class}) & `{top_var_sku.sku}` (Class {top_var_sku.abc_class}):** "
+            f"`{top_lt_sku.sku}` carries the longest supplier lead time (**{top_lt_sku.lead_time:g} days**, Criticality {top_lt_sku.item_criticality:g}), "
+            f"while `{top_var_sku.sku}` exhibits the highest demand variability (**{top_var_sku.demand_variability:.2f}**). "
+            f"Because lead-time uncertainty and demand volatility compound stockout exposure, negotiate supplier lead-time SLAs, dual-sourcing options, or safety-stock buffers using the Safety Stock & Reorder Point module."
+        ),
+        (
+            f"**SKU-Specific Operational Criticality Risk — `{top_crit_sku.sku}` (Rank #{top_crit_sku.rank}, Class {top_crit_sku.abc_class}):** "
+            f"Holds the highest criticality rating (**{top_crit_sku.item_criticality:g}**, ADU ${top_crit_sku.annual_dollar_usage:,.2f}, Lead Time {top_crit_sku.lead_time:g} days). "
+            f"A stockout on a high-criticality component risks downstream production stoppages or customer SLA penalties beyond direct unit margin loss."
+        ),
+        (
+            f"**Class A Control Policy ({cnt_a} SKUs — {class_a_skus}):** Implement continuous review `(s, Q)`, weekly cycle counting (target >=99.5% inventory record accuracy), "
+            f"and active supplier OTIF tracking. *Suggested Cycle Service Level: 95%–99% (Management Recommendation — policy guideline, not a mathematically optimized service level; "
+            f"run the Safety Stock & Reorder Point model for formal SKU-level optimization).*"
+        ),
+        (
+            f"**Class B Control Policy ({cnt_b} SKUs — {class_b_skus}; {pct_adu_b:.1f}% ADU):** Use periodic review `(R, S)` or automated reorder-point replenishment with monthly/quarterly cycle counts. "
+            f"Monitor elevated-risk Class B SKUs (such as high-lead-time or high-variability items) for potential reclassification. "
+            f"*Suggested Cycle Service Level: 90%–95% (Management Recommendation — heuristic guideline, not an optimized service level).*"
+        ),
+        (
+            f"**Class C Control Policy ({cnt_c} SKUs — {class_c_skus}; {pct_adu_c:.1f}% ADU):** Streamline replenishment via two-bin, min-max, or bulk ordering with semi-annual audits to minimize administrative ordering overhead. "
+            f"*Suggested Cycle Service Level: 85%–90% (Management Recommendation — heuristic guideline, not an optimized service level).*"
+        ),
+    ]
+    return insights
+
+
 class InventoryDecisionAgent:
     """
     Intelligent Supply Chain Inventory Decision Agent.
@@ -128,6 +366,16 @@ class InventoryDecisionAgent:
                 r"order\s*cost", r"setup\s*cost", r"setup\s*expense", r"cost\s*per\s*order",
                 r"cost\s*of\s*placing\s*an\s*order", r"ordering/setup\s*cost", r"batch\s*size",
                 r"optimal\s*order\s*(?:quantity|size)", r"annual\s*demand"
+            ],
+            InventoryModelType.MULTICRITERIA_CLASSIFICATION: [
+                r"multicriteria", r"multi[\s-]criteria", r"\babc\b", r"abc\s*classification",
+                r"abc\s*(?:analysis|categories|classes|tiers)",
+                r"inventory\s*classification", r"classify\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory|dataset|data|csv|file)",
+                r"rank\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory)",
+                r"uploaded\s*(?:csv|file|data|dataset|inventory|skus?|items?)",
+                r"annual\s*dollar\s*usage", r"item\s*criticality", r"demand\s*variability",
+                r"min[\s-]max", r"weighted\s*(?:inventory\s*)?score", r"prioritize\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory)",
+                r"\bsku[\s-]*[a-z0-9]+"
             ]
         }
 
@@ -135,9 +383,9 @@ class InventoryDecisionAgent:
     # Step 1: Identify Model
     # =================================================================
 
-    def identify_model(self, question: str) -> ModelIdentificationResult:
+    def identify_model(self, question: str, has_uploaded_items: bool = False) -> ModelIdentificationResult:
         """
-        Classifies the user question into one of the 5 inventory models.
+        Classifies the user question into one of the 6 inventory models.
         Uses multi-pattern semantic scoring and context disambiguation.
         """
         q_lower = question.lower()
@@ -150,6 +398,15 @@ class InventoryDecisionAgent:
                     scores[model] += len(matches) * 2.0
 
         # Disambiguation logic:
+        # If multicriteria ABC / criticality / annual dollar usage / SKU classification appears
+        if re.search(r"multicriteria|multi[\s-]criteria|abc\s*(?:classification|analysis|classes|tiers)|\babc\b|item\s*criticality|annual\s*dollar\s*usage|classify\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory|dataset|csv)|weighted\s*(?:inventory\s*)?score|rank\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory)", q_lower):
+            scores[InventoryModelType.MULTICRITERIA_CLASSIFICATION] += 10.0
+
+        # If an uploaded Multicriteria ABC dataset is active and user asks to analyze/classify/recommend on it
+        if has_uploaded_items and re.search(r"uploaded|my\s*(?:csv|file|data|dataset|inventory|skus?|items?)|this\s*(?:csv|file|data|dataset|inventory)|which\s*skus?|class\s*a\b|inventory\s*management\s*recommendations?", q_lower):
+            if not re.search(r"\beoq\b|economic\s*order|quantity\s*discount|price\s*break|newsvendor|salvage|review\s*period|reorder\s*point|safety\s*stock", q_lower):
+                scores[InventoryModelType.MULTICRITERIA_CLASSIFICATION] += 10.0
+
         # If quantity discount phrases appear, prioritize Quantity Discount
         if re.search(r"discount|price\s*tier|price\s*break|quantity\s*break|\btiers?\b|\bbreak\s*point\b|price\s*schedule|pricing\s*schedule|\bschedule\b|\bbrackets?\b", q_lower):
             scores[InventoryModelType.QUANTITY_DISCOUNT] += 7.0
@@ -288,7 +545,12 @@ class InventoryDecisionAgent:
     # Step 2: Extract Inputs
     # =================================================================
 
-    def extract_inputs(self, question: str, model_type: InventoryModelType) -> InputExtractionResult:
+    def extract_inputs(
+        self,
+        question: str,
+        model_type: InventoryModelType,
+        uploaded_items: Optional[List[Dict[str, Any]]] = None,
+    ) -> InputExtractionResult:
         """
         Examines the entire question before declaring any information missing.
         Recognizes common supply chain terminology, synonyms, and domain specifications.
@@ -330,14 +592,20 @@ class InventoryDecisionAgent:
                 extracted["ordering_cost"] = ord_res[0]
                 raw_matches["ordering_cost"] = ord_res[1]
 
-            # 1.2 Annual Demand
+            # 1.2 Demand (daily, weekly, monthly, or annual)
             demand_synonyms = [
                 r"annual\s*demand",
                 r"yearly\s*demand",
+                r"monthly\s*demand",
+                r"weekly\s*demand",
+                r"daily\s*demand",
                 r"annual\s*usage",
+                r"monthly\s*usage",
+                r"weekly\s*usage",
+                r"daily\s*usage",
                 r"annual\s*requirement",
                 r"annual\s*sales",
-                r"demand\s*per\s*year",
+                r"demand\s*per\s*(?:year|month|week|day)",
                 r"demand\s*(?:is|of|averages|amounts\s*to)?",
                 r"sells?\s*\d+\s*units",
                 r"uses?\s*\d+\s*units",
@@ -353,6 +621,18 @@ class InventoryDecisionAgent:
                 if m_sell:
                     extracted["annual_demand"] = float(m_sell.group(1))
                     raw_matches["annual_demand"] = "sells X units"
+
+            # Detect demand time period (daily / weekly / monthly / annual)
+            demand_period = "annual"
+            if re.search(r"(?:\bdaily\s+(?:demand|usage|sales)|\bdemand\b[^.\n,;]*?\b(?:per\s+day|/\s*day|daily)\b|units\s*(?:per\s+day|/\s*day))", q, re.I):
+                demand_period = "daily"
+            elif re.search(r"(?:\bweekly\s+(?:demand|usage|sales)|\bdemand\b[^.\n,;]*?\b(?:per\s+week|/\s*week|weekly)\b|units\s*(?:per\s+week|/\s*week))", q, re.I):
+                demand_period = "weekly"
+            elif re.search(r"(?:\bmonthly\s+(?:demand|usage|sales)|\bdemand\b[^.\n,;]*?\b(?:per\s+month|/\s*month|monthly)\b|units\s*(?:per\s+month|/\s*month))", q, re.I):
+                demand_period = "monthly"
+            extracted["demand_period"] = demand_period
+            if demand_period != "annual":
+                assumptions.append(f"Detected {demand_period} demand; will convert to annual units for EOQ.")
 
             # 1.3 Percentage Holding Cost / Rate
             holding_rate_synonyms = [
@@ -437,6 +717,18 @@ class InventoryDecisionAgent:
 
             m_wd = re.search(r"(?:working\s*days|days\s*per\s*year|work\s*days)\s*(?:is|of|:|=)?\s*(\d+)", q, re.I)
             extracted["work_days"] = float(m_wd.group(1)) if m_wd else 365.0
+
+            # Detect holding cost time period (daily / weekly / monthly / annual)
+            holding_period = "annual"
+            if re.search(r"(?:\bdaily\s+(?:holding|carrying)|(?:holding|carrying)[^.\n,;]*?\b(?:per\s+day|/\s*day|daily)\b)", q, re.I):
+                holding_period = "daily"
+            elif re.search(r"(?:\bweekly\s+(?:holding|carrying)|(?:holding|carrying)[^.\n,;]*?\b(?:per\s+week|/\s*week|weekly)\b)", q, re.I):
+                holding_period = "weekly"
+            elif re.search(r"(?:\bmonthly\s+(?:holding|carrying)|(?:holding|carrying)[^.\n,;]*?\b(?:per\s+month|/\s*month|monthly)\b)", q, re.I):
+                holding_period = "monthly"
+            extracted["holding_cost_period"] = holding_period
+            if holding_period != "annual":
+                assumptions.append(f"Detected {holding_period} holding cost; will convert to annual $/unit/year for EOQ.")
 
             # Resolution of holding cost (fixed vs percentage * unit_cost)
             if "holding_cost_per_unit" not in extracted:
@@ -681,13 +973,47 @@ class InventoryDecisionAgent:
             if "std_demand" not in extracted:
                 extracted["std_demand"] = 0.0
 
-            # 3.6 Time unit & order quantity (optional for fill rate)
-            time_unit = "days"
+            # 3.6 Time units (detect demand and lead-time units separately to avoid unit mismatches)
+            demand_unit: Optional[str] = None
+            lead_unit: Optional[str] = None
+
+            if re.search(r"(?:\bdaily\s+(?:demand|standard\s*deviation|std\s*dev)|\bdemand\b[^.\n,;]*?(?:per\s*day|/\s*day|daily)\b|units\s*(?:per\s*day|/\s*day))", q, re.I):
+                demand_unit = "days"
+            elif re.search(r"(?:\bweekly\s+(?:demand|standard\s*deviation|std\s*dev)|\bdemand\b[^.\n,;]*?(?:per\s*week|/\s*week|weekly)\b|units\s*(?:per\s*week|/\s*week))", q, re.I):
+                demand_unit = "weeks"
+            elif re.search(r"(?:\bmonthly\s+(?:demand|standard\s*deviation|std\s*dev)|\bdemand\b[^.\n,;]*?(?:per\s*month|/\s*month|monthly)\b|units\s*(?:per\s*month|/\s*month))", q, re.I):
+                demand_unit = "months"
+
+            if re.search(r"(?:lead[\s-]time|delivery)[^.\n,;]*?\bdays?\b|\bdays?\s*(?:lead[\s-]time|delivery)", q, re.I):
+                lead_unit = "days"
+            elif re.search(r"(?:lead[\s-]time|delivery)[^.\n,;]*?\bweeks?\b|\bweeks?\s*(?:lead[\s-]time|delivery)", q, re.I):
+                lead_unit = "weeks"
+            elif re.search(r"(?:lead[\s-]time|delivery)[^.\n,;]*?\bmonths?\b|\bmonths?\s*(?:lead[\s-]time|delivery)", q, re.I):
+                lead_unit = "months"
+
+            # Fallback if only one unit was explicitly mentioned
+            fallback_unit = "days"
             if re.search(r"\bweeks?\b", q, re.I):
-                time_unit = "weeks"
+                fallback_unit = "weeks"
             elif re.search(r"\bmonths?\b", q, re.I):
-                time_unit = "months"
-            extracted["time_unit"] = time_unit
+                fallback_unit = "months"
+
+            resolved_demand_unit = demand_unit or lead_unit or fallback_unit
+            resolved_lead_unit = lead_unit or demand_unit or fallback_unit
+            extracted["time_unit"] = resolved_demand_unit
+            extracted["demand_time_unit"] = resolved_demand_unit
+            extracted["lead_time_unit"] = resolved_lead_unit
+
+            m_dpw = re.search(r"(\d+)\s*[- ]?day\s*(?:work\s*|business\s*|operating\s*)?week", q, re.I)
+            if m_dpw:
+                extracted["days_per_week"] = float(m_dpw.group(1))
+
+            if resolved_demand_unit != resolved_lead_unit:
+                dpw = extracted.get("days_per_week", 7.0)
+                assumptions.append(
+                    f"Detected mixed time units (demand in {resolved_demand_unit}, lead time in {resolved_lead_unit}); "
+                    f"converting lead time to {resolved_demand_unit} using {dpw:g} days/week."
+                )
 
             oq_res = self._extract_entity(q, [r"order\s*quantity", r"batch\s*size", r"lot\s*size", r"\bQ\b"])
             if oq_res:
@@ -888,6 +1214,119 @@ class InventoryDecisionAgent:
 
             extracted["demand_distribution"] = "normal"
 
+        # -------------------------------------------------------------
+        # 6. Multicriteria Inventory Classification (ABC)
+        # -------------------------------------------------------------
+        elif model_type == InventoryModelType.MULTICRITERIA_CLASSIFICATION:
+            # 6.1 Parse inline SKU records (separated by ';' or newlines or 'SKU-...' blocks)
+            parsed_items: List[Dict[str, Any]] = []
+            sku_segments = re.split(r";|\n+", q)
+            # Also handle inline SKU definitions separated without semicolons
+            expanded_segments: List[str] = []
+            for seg in sku_segments:
+                sub_parts = re.split(r"(?=\bSKU[\s:-]*[A-Za-z0-9_-]+)", seg, flags=re.I)
+                for sp in sub_parts:
+                    if sp and sp.strip():
+                        expanded_segments.append(sp.strip())
+
+            for seg in expanded_segments:
+                m_sku = re.search(r"\b(SKU[\s-]*[A-Za-z0-9_-]+)\b", seg, re.I)
+                if not m_sku:
+                    continue
+                sku_label = re.sub(r"\s+", "-", m_sku.group(1).strip()).upper()
+                seg_body = seg[m_sku.end():]
+
+                m_dem = re.search(r"(?:annual\s*)?demand\s*(?:is|of|:|=)?\s*(\d+(?:\.\d+)?)", seg_body, re.I)
+                m_uc = re.search(r"(?:unit\s*)?cost\s*(?:is|of|:|=)?\s*\$?\s*(\d+(?:\.\d+)?)", seg_body, re.I)
+                m_lt = re.search(r"lead[\s-]*time\s*(?:is|of|:|=)?\s*(\d+(?:\.\d+)?)", seg_body, re.I)
+                m_crit = re.search(r"(?:item\s*)?criticality\s*(?:is|of|:|=)?\s*(\d+(?:\.\d+)?)", seg_body, re.I)
+                m_var = re.search(r"(?:demand\s*)?(?:variability|cv)\s*(?:is|of|:|=)?\s*(\d+(?:\.\d+)?)", seg_body, re.I)
+
+                if all([m_dem, m_uc, m_lt, m_crit, m_var]):
+                    parsed_items.append({
+                        "sku": sku_label,
+                        "annual_demand": float(m_dem.group(1)),
+                        "unit_cost": float(m_uc.group(1)),
+                        "lead_time": float(m_lt.group(1)),
+                        "item_criticality": float(m_crit.group(1)),
+                        "demand_variability": float(m_var.group(1)),
+                    })
+
+            if parsed_items:
+                extracted["items"] = parsed_items
+                raw_matches["items"] = f"Extracted {len(parsed_items)} SKU records"
+            elif uploaded_items and len(uploaded_items) > 0:
+                extracted["items"] = uploaded_items
+                raw_matches["items"] = f"Uploaded inventory dataset ({len(uploaded_items)} SKUs)"
+                assumptions.append(
+                    f"Using uploaded Multicriteria ABC inventory dataset ({len(uploaded_items)} SKUs) preserved in session state."
+                )
+            elif re.search(r"\bsample\s*(?:data|dataset|skus?|inventory|template)\b", q, re.I):
+                extracted["items"] = get_sample_multicriteria_data()
+                assumptions.append("Loaded built-in 12-SKU sample inventory dataset as explicitly requested.")
+            else:
+                missing.append(
+                    "items (upload a Multicriteria ABC CSV, provide inline SKU records, or mention 'sample dataset')"
+                )
+
+            # 6.2 Extract custom criteria weights if provided
+            weight_patterns = {
+                "annual_dollar_usage": [r"annual\s*dollar\s*usage", r"dollar\s*usage", r"\badu\b"],
+                "lead_time": [r"lead[\s-]*time"],
+                "item_criticality": [r"item\s*criticality", r"criticality"],
+                "demand_variability": [r"demand\s*variability", r"variability"],
+                "annual_demand": [r"annual\s*demand"],
+                "unit_cost": [r"unit\s*cost"],
+            }
+            extracted_weights: Dict[str, float] = {}
+            for crit_key, pats in weight_patterns.items():
+                for pat in pats:
+                    mw = re.search(rf"(?:{pat})\s*(?:weight\s*)?(?:is|of|:|=)?\s*(\d+(?:\.\d+)?)\s*%", q, re.I)
+                    if not mw:
+                        mw = re.search(rf"(\d+(?:\.\d+)?)\s*%\s*(?:for\s*|on\s*|to\s*)?(?:{pat})", q, re.I)
+                    if mw:
+                        extracted_weights[crit_key] = float(mw.group(1))
+                        break
+
+            if extracted_weights:
+                extracted["weights"] = extracted_weights
+                raw_matches["weights"] = extracted_weights
+            else:
+                extracted["weights"] = {
+                    "annual_dollar_usage": 40.0,
+                    "lead_time": 20.0,
+                    "item_criticality": 25.0,
+                    "demand_variability": 15.0,
+                }
+                assumptions.append(
+                    "Criteria weights not explicitly specified; applied default weights (Annual Dollar Usage 40%, Lead Time 20%, Item Criticality 25%, Demand Variability 15%)."
+                )
+
+            # 6.3 Optional cost-direction overrides
+            directions: Dict[str, str] = {}
+            for crit_key, pats in weight_patterns.items():
+                for pat in pats:
+                    if re.search(rf"(?:{pat})[^.;\n]*?\b(?:as\s*cost|cost\s*criterion|lower\s*is\s*better)\b", q, re.I):
+                        directions[crit_key] = "cost"
+                        break
+            if directions:
+                extracted["criteria_directions"] = directions
+
+            # 6.4 Optional adjustable ABC thresholds
+            if re.search(r"cumulative\s*(?:weighted\s*)?score", q, re.I):
+                extracted["threshold_method"] = "cumulative_score_pct"
+            elif re.search(r"top\s*sku|percentile", q, re.I):
+                extracted["threshold_method"] = "top_sku_pct"
+            else:
+                extracted["threshold_method"] = "score"
+
+            m_thr_a = re.search(r"class\s*A\s*(?:>=|>=|threshold\s*(?:of|is|=)?|cutoff\s*(?:of|is|=)?)\s*(\d+(?:\.\d+)?)", q, re.I)
+            m_thr_b = re.search(r"class\s*B\s*(?:>=|>=|threshold\s*(?:of|is|=)?|cutoff\s*(?:of|is|=)?)\s*(\d+(?:\.\d+)?)", q, re.I)
+            if m_thr_a:
+                extracted["class_a_threshold"] = float(m_thr_a.group(1))
+            if m_thr_b:
+                extracted["class_b_threshold"] = float(m_thr_b.group(1))
+
         return InputExtractionResult(
             model_type=model_type,
             extracted_params=extracted,
@@ -910,6 +1349,7 @@ class InventoryDecisionAgent:
             InventoryModelType.SAFETY_STOCK_ROP: (calculate_rop, "calculate_rop"),
             InventoryModelType.FIXED_PERIOD_REVIEW: (calculate_periodic_review, "calculate_periodic_review"),
             InventoryModelType.NEWSVENDOR: (calculate_newsvendor, "calculate_newsvendor"),
+            InventoryModelType.MULTICRITERIA_CLASSIFICATION: (calculate_multicriteria_abc, "calculate_multicriteria_abc"),
         }
         return mapping[model_type]
 
@@ -987,6 +1427,13 @@ class InventoryDecisionAgent:
             if res.critical_fractile <= 0 or res.critical_fractile >= 1:
                 checks.append(VerificationCheck("Critical Ratio Bounds", False, "Critical fractile must be strictly in (0, 1)", "ERROR"))
 
+        elif model_type == InventoryModelType.MULTICRITERIA_CLASSIFICATION:
+            assert isinstance(res, MulticriteriaABCResult)
+            if res.total_items <= 0:
+                checks.append(VerificationCheck("Non-Empty Portfolio", False, "At least one SKU is required", "ERROR"))
+            if abs(sum(res.weights_pct.values()) - 100.0) > 0.01:
+                checks.append(VerificationCheck("Weight Sum Check", False, "Criteria weights must sum to 100%", "ERROR"))
+
         all_passed = all(c.passed for c in checks if c.severity == "ERROR")
         return VerificationSummary(
             model_type=model_type,
@@ -1032,13 +1479,23 @@ class InventoryDecisionAgent:
         if model_type == InventoryModelType.EOQ:
             assert isinstance(res, EOQResult)
             headline = f"Order {res.optimal_order_quantity:,.0f} units per replenishment order ({res.orders_per_year:.1f} orders/year)."
+            conv_lines = ""
+            if res.demand_period != "annual" or res.holding_cost_period != "annual":
+                orig_d = res.original_demand if res.original_demand is not None else res.annual_demand
+                orig_h = res.original_holding_cost if res.original_holding_cost is not None else res.holding_cost_per_unit
+                conv_lines = (
+                    f"Unit Conversion to Consistent Annual Units:\n"
+                    f"  Original Demand       = {orig_d:,.2f} units ({res.demand_period}) -> Annual D = {res.annual_demand:,.2f} units/year\n"
+                    f"  Original Holding Cost = ${orig_h:,.4f}/unit ({res.holding_cost_period}) -> Annual H = ${res.holding_cost_per_unit:,.4f}/unit/year\n\n"
+                )
             derivation = (
+                f"{conv_lines}"
                 f"EOQ Equation:\n"
                 f"  Q* = sqrt((2 * D * S) / H)\n"
-                f"     = sqrt((2 * {res.annual_demand:,.0f} * ${res.ordering_cost:,.2f}) / ${res.holding_cost_per_unit:,.2f})\n"
+                f"     = sqrt((2 * {res.annual_demand:,.2f} * ${res.ordering_cost:,.2f}) / ${res.holding_cost_per_unit:,.4f})\n"
                 f"     = {res.optimal_order_quantity:,.2f} units (approx. {round(res.optimal_order_quantity)} units)\n"
-                f"Annual Ordering Cost = (D / Q*) * S = ({res.annual_demand:,.0f} / {res.optimal_order_quantity:,.2f}) * ${res.ordering_cost:,.2f} = ${res.annual_ordering_cost:,.2f}\n"
-                f"Annual Holding Cost  = (Q* / 2) * H = ({res.optimal_order_quantity:,.2f} / 2) * ${res.holding_cost_per_unit:,.2f} = ${res.annual_holding_cost:,.2f}"
+                f"Annual Ordering Cost = (D / Q*) * S = ({res.annual_demand:,.2f} / {res.optimal_order_quantity:,.2f}) * ${res.ordering_cost:,.2f} = ${res.annual_ordering_cost:,.2f}\n"
+                f"Annual Holding Cost  = (Q* / 2) * H = ({res.optimal_order_quantity:,.2f} / 2) * ${res.holding_cost_per_unit:,.4f} = ${res.annual_holding_cost:,.2f}"
             )
             numeric_dict = {
                 "Optimal Order Quantity (EOQ)": f"{res.optimal_order_quantity:,.2f} units",
@@ -1085,17 +1542,29 @@ class InventoryDecisionAgent:
         elif model_type == InventoryModelType.SAFETY_STOCK_ROP:
             assert isinstance(res, SafetyStockROPResult)
             headline = f"Set Reorder Point (ROP) to {res.reorder_point:,.1f} units (incorporating {res.safety_stock:,.1f} units of Safety Stock) for a {res.service_level*100:.1f}% Service Level."
+            conv_block = ""
+            if res.lead_time_unit != res.demand_time_unit:
+                orig_lt = res.original_inputs.get("lead_time", res.mean_lead_time)
+                orig_slt = res.original_inputs.get("std_lead_time", res.std_lead_time)
+                conv_block = (
+                    f"Time-Unit Harmonization (all aligned to {res.time_unit}):\n"
+                    f"  Lead Time (L): {orig_lt:g} {res.lead_time_unit} -> {res.mean_lead_time:.4g} {res.time_unit}\n"
+                    f"  Lead-Time Std Dev (sigma_L): {orig_slt:g} {res.lead_time_unit} -> {res.std_lead_time:.4g} {res.time_unit}\n\n"
+                )
             derivation = (
-                f"Safety Stock & ROP Formulas:\n"
-                f"  Expected Lead Time Demand (mu_LTD) = d * L = {res.mean_demand_per_period:,.1f} * {res.mean_lead_time:.1f} = {res.lead_time_demand_mean:,.1f} units\n"
-                f"  Lead Time Demand Std Dev (sigma_LTD) = {res.lead_time_demand_std:,.2f} units ({res.uncertainty_type})\n"
+                f"{conv_block}"
+                f"Safety Stock & ROP Formulas ({res.uncertainty_type}):\n"
+                f"  Formula: {res.formula_used}\n"
+                f"  Expected Lead Time Demand (mu_LTD) = d * L = {res.mean_demand_per_period:,.2f} * {res.mean_lead_time:.4g} = {res.lead_time_demand_mean:,.2f} units\n"
+                f"  Lead Time Demand Std Dev (sigma_LTD) = {res.lead_time_demand_std:,.4f} units\n"
                 f"  Z-Score for {res.service_level*100:.1f}% Cycle Service Level = {res.z_score:.4f}\n"
-                f"  Safety Stock (SS) = Z * sigma_LTD = {res.z_score:.4f} * {res.lead_time_demand_std:,.2f} = {res.safety_stock:,.2f} units\n"
-                f"  Reorder Point (ROP) = mu_LTD + SS = {res.lead_time_demand_mean:,.1f} + {res.safety_stock:,.2f} = {res.reorder_point:,.2f} units"
+                f"  Safety Stock (SS) = Z * sigma_LTD = {res.z_score:.4f} * {res.lead_time_demand_std:,.4f} = {res.safety_stock:,.2f} units\n"
+                f"  Reorder Point (ROP) = mu_LTD + SS = {res.lead_time_demand_mean:,.2f} + {res.safety_stock:,.2f} = {res.reorder_point:,.2f} units"
             )
             numeric_dict = {
                 "Reorder Point (ROP)": f"{res.reorder_point:,.1f} units (Order when inventory drops to this level)",
                 "Safety Stock Buffer": f"{res.safety_stock:,.1f} units",
+                "Service-Level Z-Score": f"{res.z_score:.4f}",
                 "Expected Lead Time Demand": f"{res.lead_time_demand_mean:,.1f} units",
                 "Cycle Service Level (CSL)": f"{res.service_level*100:.1f}%",
                 "Stockout Probability per Replenishment Cycle": f"{res.stockout_risk:.1f}%",
@@ -1161,10 +1630,65 @@ class InventoryDecisionAgent:
                 f"Value of Better Forecasting: Perfect demand information would yield up to an additional ${res.evpi:,.2f} in profit."
             ]
 
+        elif model_type == InventoryModelType.MULTICRITERIA_CLASSIFICATION:
+            assert isinstance(res, MulticriteriaABCResult)
+            cnt_a = res.class_summary["A"]["count"]
+            cnt_b = res.class_summary["B"]["count"]
+            cnt_c = res.class_summary["C"]["count"]
+            pct_adu_a = res.class_summary["A"]["pct_dollar_usage"]
+            top_item = res.items[0]
+
+            headline = (
+                f"Classified {res.total_items} SKUs into Class A ({cnt_a}), Class B ({cnt_b}), and Class C ({cnt_c}). "
+                f"Top-ranked priority item is {top_item.sku} (Weighted Score = {top_item.weighted_score:.6f}, Class {top_item.abc_class}); "
+                f"Class A items represent {pct_adu_a:.1f}% of Total Annual Dollar Usage (${res.total_annual_dollar_usage:,.2f})."
+            )
+            weights_str = ", ".join([f"{k}: {v:.1f}% ({res.criteria_directions[k]})" for k, v in res.weights_pct.items()])
+            ranked_lines = "\n".join([
+                f"  #{it.rank:<2d} | {it.sku:<10s} | ADU=${it.annual_dollar_usage:>10,.2f} | Score={it.weighted_score:.6f} | Class {it.abc_class}"
+                for it in res.items[:50]
+            ])
+            top_steps = build_top_sku_step_by_step_derivation(res)
+            derivation = (
+                f"Multicriteria ABC Classification (Min-Max Normalization + Weighted Scoring):\n"
+                f"  1. Annual Dollar Usage = Annual Demand * Unit Cost\n"
+                f"  2. Benefit Min-Max: x'_ij = (x_ij - min_j) / (max_j - min_j)  [0.0 if max_j == min_j]\n"
+                f"     Cost Min-Max:    x'_ij = (max_j - x_ij) / (max_j - min_j)  [0.0 if max_j == min_j]\n"
+                f"  3. Weighted Score:  S_i = sum_j (w_j * x'_ij)\n"
+                f"     Active Weights (Sum = 100%): {weights_str}\n"
+                f"  4. Threshold Rule ({res.threshold_method}): Class A = {res.class_a_threshold}, Class B = {res.class_b_threshold}\n\n"
+                f"{top_steps['plain_text']}\n\n"
+                f"Ranked SKU Results:\n{ranked_lines}"
+            )
+            numeric_dict = {
+                "Total SKUs Classified": f"{res.total_items}",
+                "Total Annual Dollar Usage": f"${res.total_annual_dollar_usage:,.2f}",
+                "Top Priority SKU": f"{top_item.sku} (Score: {top_item.weighted_score:.6f})",
+                "Class A Items": f"{cnt_a} ({res.class_summary['A']['pct_items']:.1f}% SKUs, {pct_adu_a:.1f}% ADU)",
+                "Class B Items": f"{cnt_b} ({res.class_summary['B']['pct_items']:.1f}% SKUs, {res.class_summary['B']['pct_dollar_usage']:.1f}% ADU)",
+                "Class C Items": f"{cnt_c} ({res.class_summary['C']['pct_items']:.1f}% SKUs, {res.class_summary['C']['pct_dollar_usage']:.1f}% ADU)",
+            }
+            insights = generate_multicriteria_managerial_insights(res)
+
         # Audit formatting
         audit_lines = [f"[{'PASS' if c.passed else 'FAIL'}] {c.name}: {c.message}" for c in verification.checks]
 
         # Assemble markdown report
+        extra_md_sections = []
+        if model_type == InventoryModelType.MULTICRITERIA_CLASSIFICATION and isinstance(res, MulticriteriaABCResult):
+            top_steps_md = build_top_sku_step_by_step_derivation(res)["markdown"]
+            md_table_rows = [
+                "| Rank | SKU | Annual Demand | Unit Cost ($) | Annual Dollar Usage ($) | Lead Time | Criticality | Variability | Weighted Score | ABC Class |",
+                "|---:|:---|---:|---:|---:|---:|---:|---:|---:|:---:|",
+            ]
+            for it in res.items:
+                md_table_rows.append(
+                    f"| {it.rank} | {it.sku} | {it.annual_demand:,.0f} | ${it.unit_cost:,.2f} | ${it.annual_dollar_usage:,.2f} | "
+                    f"{it.lead_time:g} | {it.item_criticality:g} | {it.demand_variability:.2f} | {it.weighted_score:.6f} | **{it.abc_class}** |"
+                )
+            extra_md_sections.append(top_steps_md)
+            extra_md_sections.append("## Ranked Multicriteria ABC Classification Table\n\n" + "\n".join(md_table_rows))
+
         report_sections = [
             f"# Supply Chain Inventory Decision Report",
             f"**Customer Query:** \"{question}\"\n",
@@ -1172,15 +1696,16 @@ class InventoryDecisionAgent:
             f"> **{headline}**\n",
             f"## 2. Decision Model & Pipeline",
             f"- **Model Selected:** {model_type.value}",
-            f"- **Confidence:** {model_id.confidence*100:.0f}%",
+            f"- **Model Identification Confidence (Routing Heuristic):** {model_id.confidence*100:.0f}% *(Note: Model identification confidence reflects keyword/intent routing certainty only — it is NOT a measure of mathematical calculation accuracy. All calculations are deterministic and audited below.)*",
             f"- **Identification Logic:** {model_id.reasoning}\n",
             f"## 3. Mathematical Formulation & Calculation",
             f"```text\n{derivation}\n```\n",
+            *extra_md_sections,
             f"## 4. Key Supply Chain Performance Indicators",
             "\n".join([f"- **{k}:** {v}" for k, v in numeric_dict.items()]),
             f"\n## 5. Verification & Mathematical Sanity Audit",
             "\n".join([f"- {line}" for line in audit_lines]),
-            f"\n## 6. Managerial & Operational Insights",
+            f"\n## 6. Managerial Insights, SKU Risk Assessments & Policy Recommendations",
             "\n".join([f"- {insight}" for insight in insights])
         ]
         formatted_report = "\n\n".join(report_sections)
@@ -1198,20 +1723,26 @@ class InventoryDecisionAgent:
     # Complete Pipeline Runner
     # =================================================================
 
-    def process_question(self, question: str) -> AgentResponse:
+    def process_question(
+        self,
+        question: str,
+        uploaded_items: Optional[List[Dict[str, Any]]] = None,
+    ) -> AgentResponse:
         """
         Executes the entire 7-stage architecture:
         Customer Question → Identify Model → Extract Inputs → Select Python Tool → Calculate → Verify → Explain
         """
         pipeline_trace = []
         pipeline_trace.append(f"[Stage 1 - Input]: Received question: '{question}'")
+        if uploaded_items:
+            pipeline_trace.append(f"[Stage 1b - Session Context]: {len(uploaded_items)} uploaded SKU records available.")
 
         # 1. Identify Model
-        model_id = self.identify_model(question)
+        model_id = self.identify_model(question, has_uploaded_items=bool(uploaded_items))
         pipeline_trace.append(f"[Stage 2 - Identify Model]: Classified as '{model_id.selected_model.value}' (Confidence: {model_id.confidence*100:.0f}%)")
 
         # 2. Extract Inputs
-        input_ext = self.extract_inputs(question, model_id.selected_model)
+        input_ext = self.extract_inputs(question, model_id.selected_model, uploaded_items=uploaded_items)
         pipeline_trace.append(f"[Stage 3 - Extract Inputs]: Extracted {len(input_ext.extracted_params)} parameters. Missing: {input_ext.missing_required_params or 'None'}")
 
         # If critical required parameters are missing, handle gracefully

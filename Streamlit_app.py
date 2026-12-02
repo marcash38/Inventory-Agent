@@ -9,10 +9,44 @@ Interactive Web Application powered by Streamlit and pure Python inventory model
 6. AI Natural Language Decision Agent
 """
 
+import os
+import sys
 import math
+import inspect
+import importlib
 import streamlit as st
 import pandas as pd
 import numpy as np
+import altair as alt
+
+# Ensure local workspace directory is prioritized and synchronize hot-reloaded modules cleanly
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+def _load_fresh_module(mod_name: str, expected_filename: str, force_reload: bool = False):
+    """Loads a local module and reloads it if a stale cached version is present in sys.modules."""
+    expected_path = os.path.abspath(os.path.join(_APP_DIR, expected_filename))
+    current_mtime = os.path.getmtime(expected_path) if os.path.exists(expected_path) else None
+    mod = importlib.import_module(mod_name)
+    mod_file = os.path.abspath(getattr(mod, "__file__", "") or "")
+    loaded_mtime = getattr(mod, "_agy_loaded_mtime", None)
+    needs_reload = (
+        force_reload
+        or (mod_file != expected_path)
+        or (loaded_mtime is not None and current_mtime is not None and loaded_mtime != current_mtime)
+    )
+    if needs_reload:
+        mod = importlib.reload(mod)
+    if current_mtime is not None:
+        setattr(mod, "_agy_loaded_mtime", current_mtime)
+    return mod, needs_reload
+
+_tools_stale = (
+    "inventory_tools" in sys.modules
+    and not hasattr(sys.modules["inventory_tools"], "calculate_multicriteria_abc")
+)
+_inv_tools_mod, _tools_reloaded = _load_fresh_module("inventory_tools", "inventory_tools.py", force_reload=_tools_stale)
 
 from inventory_tools import (
     calculate_eoq,
@@ -20,6 +54,11 @@ from inventory_tools import (
     calculate_rop,
     calculate_periodic_review,
     calculate_newsvendor,
+    calculate_multicriteria_abc,
+    get_sample_multicriteria_data,
+    MCIC_CRITERIA_METADATA,
+    get_annualization_factor,
+    get_time_unit_conversion_factor,
     normal_cdf,
     normal_pdf,
     normal_ppf,
@@ -28,12 +67,30 @@ from inventory_tools import (
     SafetyStockROPResult,
     FixedPeriodReviewResult,
     NewsvendorResult,
+    MulticriteriaABCResult,
 )
+
+_agent_stale = _tools_reloaded
+if "inventory_agent" in sys.modules and not _agent_stale:
+    _cached_agent = sys.modules["inventory_agent"]
+    if (
+        not hasattr(getattr(_cached_agent, "InventoryModelType", None), "MULTICRITERIA_CLASSIFICATION")
+        or not hasattr(_cached_agent, "build_top_sku_step_by_step_derivation")
+    ):
+        _agent_stale = True
+    else:
+        _pq_params = inspect.signature(_cached_agent.InventoryDecisionAgent.process_question).parameters
+        if "uploaded_items" not in _pq_params:
+            _agent_stale = True
+
+_inv_agent_mod, _ = _load_fresh_module("inventory_agent", "inventory_agent.py", force_reload=_agent_stale)
 
 from inventory_agent import (
     InventoryDecisionAgent,
     InventoryModelType,
     AgentResponse,
+    build_top_sku_step_by_step_derivation,
+    generate_multicriteria_managerial_insights,
 )
 
 # =====================================================================
@@ -62,18 +119,63 @@ st.markdown("""
         margin-bottom: 1.5rem;
     }
     .metric-card {
-        background-color: #F8FAFC;
-        border: 1px solid #E2E8F0;
+        background-color: #FFFFFF;
+        border: 1px solid #CBD5E1;
         border-radius: 8px;
-        padding: 16px;
-        box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+        padding: 15px 18px;
+        box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+        margin-bottom: 10px;
+        min-height: 108px;
+    }
+    .kpi-label {
+        font-size: 0.90rem;
+        font-weight: 700;
+        color: #1E293B;
+        margin-bottom: 4px;
+    }
+    .kpi-value {
+        font-size: 1.50rem;
+        font-weight: 700;
+        color: #0F172A;
+        line-height: 1.25;
+        word-break: break-word;
+    }
+    .kpi-sub {
+        font-size: 0.88rem;
+        color: #1D4ED8;
+        margin-top: 5px;
+        font-weight: 600;
+        word-break: break-word;
     }
     .rec-box {
         background-color: #EFF6FF;
-        border-left: 5px solid #2563EB;
-        padding: 14px 18px;
-        border-radius: 4px;
+        border-left: 5px solid #1D4ED8;
+        color: #0F172A;
+        padding: 15px 20px;
+        border-radius: 6px;
         margin: 15px 0;
+    }
+    .rec-box h4 {
+        color: #1E3A8A;
+        margin-top: 0;
+        margin-bottom: 6px;
+    }
+    /* High-contrast readability for captions, static tables, and numerical inputs */
+    [data-testid="stCaptionContainer"] p {
+        font-size: 0.90rem;
+        opacity: 0.95;
+    }
+    [data-testid="stWidgetLabel"] p {
+        font-weight: 600;
+    }
+    .stNumberInput input {
+        font-weight: 600;
+    }
+    [data-testid="stTable"] table {
+        font-size: 0.92rem;
+    }
+    [data-testid="stTable"] th {
+        font-weight: 700;
     }
     .stTabs [data-baseweb="tab-list"] {
         gap: 8px;
@@ -116,6 +218,7 @@ with st.sidebar:
     st.caption("• **Safety Stock & ROP:** 4 uncertainty demand/lead-time regimes")
     st.caption("• **Fixed-Period Review:** Periodic review order-up-to (R, S)")
     st.caption("• **Newsvendor:** Single-period critical fractile stocking")
+    st.caption("• **Multicriteria ABC:** Weighted min-max SKU classification")
     st.caption("• **AI Agent:** Natural language supply chain inquiry")
     st.divider()
     st.caption("Powered by `inventory_tools.py` & `inventory_agent.py`")
@@ -238,6 +341,10 @@ def perform_multicriteria_classification(
     # Multi-attribute composite score and Pareto classification
     composite_score = (w_sales * sales_share + w_hits * hits_share).round(6)
     res["Composite Score"] = composite_score
+    comp_sorted_idx = composite_score.sort_values(ascending=False, kind="mergesort").index
+    tot_comp = float(composite_score.sum())
+    cum_comp_pct = (composite_score.loc[comp_sorted_idx] / tot_comp * 100).cumsum().round(2) if tot_comp > 0 else pd.Series(0.0, index=comp_sorted_idx)
+    res["Cumulative Composite %"] = cum_comp_pct.reindex(res.index)
     res["Multicriteria Class"] = assign_pareto_classes(composite_score)
 
     # 2D Cross-criteria matrix identifier (e.g. AA, AB, BA, CD)
@@ -245,6 +352,197 @@ def perform_multicriteria_classification(
 
     res.index = original_index
     return res
+
+
+def summarize_abcd_classification(
+    df_classified: pd.DataFrame,
+    class_col: str = "Multicriteria Class",
+    include_total: bool = True
+) -> pd.DataFrame:
+    """
+    Summarizes item counts, total sales, percentage of sales, total hits, and percentage of hits
+    for each ABCD category (A, B, C, D), with an optional Total audit row.
+    """
+    n_items = len(df_classified)
+    tot_sales = float(df_classified["_Sales_Numeric"].sum()) if n_items > 0 else 0.0
+    tot_hits = float(df_classified["_Hits_Numeric"].sum()) if n_items > 0 else 0.0
+
+    rows = []
+    for cls_label in ["A", "B", "C", "D"]:
+        sub = df_classified[df_classified[class_col] == cls_label]
+        cls_items = len(sub)
+        cls_sales_val = float(sub["_Sales_Numeric"].sum())
+        cls_hits_val = float(sub["_Hits_Numeric"].sum())
+        rows.append({
+            "Class": cls_label,
+            "Item Count": cls_items,
+            "% of Items": f"{(cls_items / n_items * 100 if n_items > 0 else 0.0):.2f}%",
+            "Total Sales ($)": f"${cls_sales_val:,.2f}",
+            "% of Sales": f"{(cls_sales_val / tot_sales * 100 if tot_sales > 0 else 0.0):.2f}%",
+            "Total Hits": f"{cls_hits_val:,.0f}",
+            "% of Hits": f"{(cls_hits_val / tot_hits * 100 if tot_hits > 0 else 0.0):.2f}%",
+        })
+
+    if include_total:
+        rows.append({
+            "Class": "Total",
+            "Item Count": n_items,
+            "% of Items": "100.00%" if n_items > 0 else "0.00%",
+            "Total Sales ($)": f"${tot_sales:,.2f}",
+            "% of Sales": "100.00%" if tot_sales > 0 else "0.00%",
+            "Total Hits": f"{tot_hits:,.0f}",
+            "% of Hits": "100.00%" if tot_hits > 0 else "0.00%",
+        })
+
+    return pd.DataFrame(rows)
+
+
+def detect_csv_schema(df: pd.DataFrame) -> dict:
+    """
+    Detects which supported inventory CSV schema(s) match the uploaded DataFrame:
+      1. Inventory Overview: Product, Category, Units, Unit Cost
+      2. Sales & Hits ABCD Classification: Item Number, Item Name, UoM, Sales ($), Hits
+      3. Multicriteria ABC Classification: SKU, Annual Demand, Unit Cost, Lead Time,
+         Item Criticality, Demand Variability (case-insensitive / alias-aware)
+    """
+    cols_clean = [str(c).strip() for c in df.columns]
+    cols_lower = {c.lower() for c in cols_clean}
+
+    # Schema 1: Inventory Overview
+    overview_required = ["Product", "Category", "Units", "Unit Cost"]
+    has_overview = set(overview_required).issubset(cols_clean)
+
+    # Schema 2: Sales & Hits ABCD Classification
+    classification_required = ["Item Number", "Item Name", "UoM", "Hits"]
+    sales_col = None
+    for candidate in ["Sales ($)", "Sales", "Sales($)", "Sales Amount", "Sales_Amount", "Revenue"]:
+        if candidate in cols_clean:
+            sales_col = candidate
+            break
+    has_sales_hits = set(classification_required).issubset(cols_clean) and (sales_col is not None)
+
+    # Schema 3: Multicriteria ABC Classification (SKU, Annual Demand, Unit Cost, Lead Time, Item Criticality, Demand Variability)
+    mcic_field_aliases = {
+        "sku": {"sku", "item", "item number", "item_number", "item_id", "item id", "product"},
+        "annual_demand": {"annual_demand", "annual demand", "demand", "annual_usage", "annual usage"},
+        "unit_cost": {"unit_cost", "unit cost", "unit cost ($)", "unit_price", "unit price", "cost"},
+        "lead_time": {"lead_time", "lead time", "lead time (days)", "lead_time_days", "lead time days"},
+        "item_criticality": {"item_criticality", "item criticality", "criticality", "criticality score"},
+        "demand_variability": {"demand_variability", "demand variability", "variability", "demand cv", "cv"},
+    }
+    has_mcic_abc = all(bool(cols_lower & aliases) for aliases in mcic_field_aliases.values())
+
+    detected = []
+    if has_sales_hits:
+        detected.append("sales_hits_abcd")
+    if has_mcic_abc:
+        detected.append("multicriteria_abc")
+    if has_overview:
+        detected.append("inventory_overview")
+
+    return {
+        "has_overview_schema": has_overview,
+        "has_classification_schema": has_sales_hits,
+        "sales_col": sales_col,
+        "has_multicriteria_abc_schema": has_mcic_abc,
+        "detected_schemas": detected,
+    }
+
+
+def submit_agent_question(user_query: str, uploaded_df: pd.DataFrame = None) -> AgentResponse:
+    """
+    Executes the Streamlit AI Natural Language Decision Agent submission path.
+    Accepts an optional uploaded Multicriteria ABC DataFrame preserved in session state
+    and passes its records to InventoryDecisionAgent.process_question().
+    """
+    active_records = None
+    if uploaded_df is not None and len(uploaded_df) > 0:
+        clean_df = uploaded_df.dropna(how="all")
+        if len(clean_df) > 0 and detect_csv_schema(clean_df)["has_multicriteria_abc_schema"]:
+            active_records = clean_df.to_dict(orient="records")
+    agent = InventoryDecisionAgent()
+    return agent.process_question(user_query, uploaded_items=active_records)
+
+
+def build_weighted_score_chart(mc_res: MulticriteriaABCResult) -> alt.Chart:
+    """
+    Builds a ranked Altair bar chart of Weighted Inventory Scores in ascending numerical
+    rank order, including dynamic horizontal ABC classification threshold lines (e.g., 0.70 and 0.40)
+    whenever score-based thresholds are active.
+    """
+    df_scores = pd.DataFrame({
+        "Rank": [int(itm.rank) for itm in mc_res.items],
+        "SKU": [f"#{itm.rank} {itm.sku}" for itm in mc_res.items],
+        "Weighted Score": [itm.weighted_score for itm in mc_res.items],
+        "ABC Class": [itm.abc_class for itm in mc_res.items],
+    })
+    abc_color_scale = alt.Scale(domain=["A", "B", "C"], range=["#1D4ED8", "#0F766E", "#64748B"])
+    bars = (
+        alt.Chart(df_scores)
+        .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+        .encode(
+            x=alt.X(
+                "SKU:N",
+                sort=alt.EncodingSortField(field="Rank", order="ascending"),
+                title="SKU (Ascending Rank Order)",
+                axis=alt.Axis(labelAngle=-35, labelFontSize=12, titleFontSize=13, labelLimit=140),
+            ),
+            y=alt.Y(
+                "Weighted Score:Q",
+                title="Weighted Inventory Score",
+                scale=alt.Scale(domain=[0, 1.08]),
+                axis=alt.Axis(labelFontSize=12, titleFontSize=13, format=".2f"),
+            ),
+            color=alt.Color(
+                "ABC Class:N",
+                scale=abc_color_scale,
+                legend=alt.Legend(title="ABC Class", labelFontSize=12, titleFontSize=12),
+            ),
+            tooltip=[
+                alt.Tooltip("Rank:Q", title="Rank"),
+                alt.Tooltip("SKU:N", title="SKU"),
+                alt.Tooltip("Weighted Score:Q", title="Weighted Score", format=".6f"),
+                alt.Tooltip("ABC Class:N", title="ABC Class"),
+            ],
+        )
+    )
+
+    if mc_res.threshold_method == "score":
+        thr_df = pd.DataFrame([
+            {
+                "Threshold": float(mc_res.class_a_threshold),
+                "Label": f"Class A Threshold ({mc_res.class_a_threshold:.2f})",
+                "LineColor": "#DC2626",
+            },
+            {
+                "Threshold": float(mc_res.class_b_threshold),
+                "Label": f"Class B Threshold ({mc_res.class_b_threshold:.2f})",
+                "LineColor": "#D97706",
+            },
+        ])
+        rules = (
+            alt.Chart(thr_df)
+            .mark_rule(strokeDash=[6, 4], strokeWidth=2)
+            .encode(
+                y=alt.Y("Threshold:Q"),
+                color=alt.Color("LineColor:N", scale=None),
+                tooltip=[alt.Tooltip("Label:N", title="Cutoff")],
+            )
+        )
+        labels = (
+            alt.Chart(thr_df)
+            .mark_text(align="right", baseline="bottom", dx=-6, dy=-4, fontSize=12, fontWeight="bold")
+            .encode(
+                x=alt.value("width"),
+                y=alt.Y("Threshold:Q"),
+                text="Label:N",
+                color=alt.Color("LineColor:N", scale=None),
+            )
+        )
+        return alt.layer(bars, rules, labels).properties(height=360)
+
+    return bars.properties(height=360)
+
 
 # =====================================================================
 # CSV Data Processing & Analysis (when CSV is uploaded in sidebar)
@@ -259,27 +557,68 @@ if uploaded_file is not None:
         # Normalize column names by stripping whitespace
         df_uploaded.columns = df_uploaded.columns.str.strip()
 
-        # Schema 1: Inventory Overview (Product, Category, Units, Unit Cost)
-        overview_required = ["Product", "Category", "Units", "Unit Cost"]
-        has_overview_schema = set(overview_required).issubset(df_uploaded.columns)
+        # Detect all supported inventory schemas
+        schema_info = detect_csv_schema(df_uploaded)
+        has_overview_schema = schema_info["has_overview_schema"]
+        has_classification_schema = schema_info["has_classification_schema"]
+        sales_col = schema_info["sales_col"]
+        has_multicriteria_abc_schema = schema_info["has_multicriteria_abc_schema"]
 
-        # Schema 2: Multicriteria Classification (Item Number, Item Name, UoM, Sales ($), Hits)
-        classification_required = ["Item Number", "Item Name", "UoM", "Hits"]
-        sales_col = None
-        for candidate in ["Sales ($)", "Sales", "Sales($)", "Sales Amount", "Sales_Amount", "Revenue"]:
-            if candidate in df_uploaded.columns:
-                sales_col = candidate
-                break
-
-        has_classification_schema = set(classification_required).issubset(df_uploaded.columns) and (sales_col is not None)
-
-        if not has_overview_schema and not has_classification_schema:
+        if not has_overview_schema and not has_classification_schema and not has_multicriteria_abc_schema:
             st.error(
-                "⚠️ Uploaded CSV file does not match either supported inventory schema:\n\n"
-                "• **Multicriteria Classification Schema:** Requires `Item Number`, `Item Name`, `UoM`, `Sales ($)`, `Hits`\n"
+                "⚠️ Uploaded CSV file does not match any supported inventory schema:\n\n"
+                "• **Multicriteria ABC Classification Schema:** Requires `SKU`, `Annual Demand`, `Unit Cost`, `Lead Time`, `Item Criticality`, `Demand Variability`\n"
+                "• **Sales & Hits ABCD Classification Schema:** Requires `Item Number`, `Item Name`, `UoM`, `Sales ($)`, `Hits`\n"
                 "• **Inventory Overview Schema:** Requires `Product`, `Category`, `Units`, `Unit Cost`\n\n"
                 f"**Columns detected in uploaded file:** {', '.join(df_uploaded.columns)}"
             )
+
+        # =================================================================
+        # MODULE C: Multicriteria ABC Schema (SKU, Annual Demand, Unit Cost, Lead Time, Criticality, Variability)
+        # =================================================================
+        if has_multicriteria_abc_schema:
+            # Persist in session state so Multicriteria ABC module & AI Decision Agent share the uploaded dataset
+            st.session_state["mcic_uploaded_df"] = df_uploaded.copy()
+            st.session_state["mcic_uploaded_filename"] = getattr(uploaded_file, "name", "uploaded_inventory.csv")
+
+            st.subheader("🏷️ Multicriteria ABC Inventory Dataset Loaded")
+            st.success(
+                f"✅ **Multicriteria ABC Schema Detected (`{st.session_state['mcic_uploaded_filename']}`):** "
+                f"**{len(df_uploaded)} SKUs** loaded and preserved in session state. "
+                f"You can now customize weights/thresholds in **Multicriteria Inventory Classification** "
+                f"or ask the **🤖 AI Natural Language Decision Agent** to analyze this dataset."
+            )
+
+            # Run real deterministic Multicriteria ABC calculation (never hardcoded)
+            sidebar_mcic_records = df_uploaded.dropna(how="all").to_dict(orient="records")
+            sidebar_mcic_res = calculate_multicriteria_abc(items=sidebar_mcic_records)
+
+            mc_top1, mc_top2 = st.columns([1.0, 2.2])
+            mc_top1.metric("Uploaded SKUs", f"{sidebar_mcic_res.total_items:,}")
+            mc_top2.metric("Total Annual Dollar Usage", f"${sidebar_mcic_res.total_annual_dollar_usage:,.2f}")
+
+            mc_k1, mc_k2, mc_k3 = st.columns(3)
+            mc_k1.metric("Class A SKUs", f"{sidebar_mcic_res.class_summary['A']['count']}", f"{sidebar_mcic_res.class_summary['A']['pct_dollar_usage']:.1f}% ADU")
+            mc_k2.metric("Class B SKUs", f"{sidebar_mcic_res.class_summary['B']['count']}", f"{sidebar_mcic_res.class_summary['B']['pct_dollar_usage']:.1f}% ADU")
+            mc_k3.metric("Class C SKUs", f"{sidebar_mcic_res.class_summary['C']['count']}", f"{sidebar_mcic_res.class_summary['C']['pct_dollar_usage']:.1f}% ADU")
+
+            sidebar_preview_rows = [
+                {
+                    "Rank": itm.rank,
+                    "SKU": itm.sku,
+                    "Annual Demand": itm.annual_demand,
+                    "Unit Cost ($)": f"${itm.unit_cost:,.2f}",
+                    "Annual Dollar Usage ($)": f"${itm.annual_dollar_usage:,.2f}",
+                    "Lead Time": itm.lead_time,
+                    "Item Criticality": itm.item_criticality,
+                    "Demand Variability": itm.demand_variability,
+                    "Weighted Score": round(itm.weighted_score, 4),
+                    "ABC Class": itm.abc_class,
+                }
+                for itm in sidebar_mcic_res.items
+            ]
+            st.markdown("##### Quick Ranked Preview (Default Weights: 40% ADU, 20% Lead Time, 25% Criticality, 15% Variability)")
+            st.dataframe(pd.DataFrame(sidebar_preview_rows), width="stretch")
 
         # =================================================================
         # MODULE A: Multicriteria Inventory Classification (Sales & Hits)
@@ -314,42 +653,50 @@ if uploaded_file is not None:
             meta_c4.metric("Duplicate Items", f"{duplicate_item_nums}")
 
             # Audit confirmation badge
-            if total_items == classified_items and missing_items == 0 and duplicate_records == 0:
+            abcd_sum = int(df_classified["Multicriteria Class"].isin(["A", "B", "C", "D"]).sum())
+            if total_items == classified_items == abcd_sum and missing_items == 0 and duplicate_records == 0:
                 st.success(
-                    f"✅ **Audit Verified:** All **{total_items}** inventory items were classified "
-                    f"without missing or duplicated records (100% record retention and completeness)."
+                    f"✅ **Audit Verified:** All **{total_items}** inventory items are accounted for and classified "
+                    f"into A, B, C, or D without missing or duplicated records (100% record retention and completeness)."
                 )
             else:
                 st.warning(
-                    f"⚠️ **Audit Notice:** {classified_items}/{total_items} items classified. "
+                    f"⚠️ **Audit Notice:** {classified_items}/{total_items} items classified (valid ABCD: {abcd_sum}). "
                     f"Missing: {missing_items}, Duplicate records: {duplicate_records}."
                 )
 
             # Display Classification Rules and Thresholds
             with st.expander("📐 Classification Rules & Thresholds Used to Assign Each Class", expanded=True):
                 st.markdown(r"""
-                **Multicriteria Inventory Classification Rules & Thresholds:**
+                **Multicriteria Inventory Classification Rules & Thresholds (Current Application Configuration):**
 
                 1. **Monetary Dimension — Sales ($) Pareto Thresholds:**
-                   - **Class A:** Cumulative Sales $\le 70\%$ (Top revenue drivers / Highest monetary velocity)
-                   - **Class B:** Cumulative Sales $70\% - 90\%$ (Next 20% of revenue / Moderate monetary velocity)
-                   - **Class C:** Cumulative Sales $90\% - 98\%$ (Next 8% of revenue / Low monetary velocity)
-                   - **Class D:** Cumulative Sales $> 98\%$ (Trailing 2% or negligible revenue)
+                   - Sorted by `Sales ($)` descending; cumulative sales share determines class:
+                   - **Class A:** Cumulative Sales $\le 70\%$ (includes the item crossing $70\%$)
+                   - **Class B:** Cumulative Sales $70\% - 90\%$ (next $20\%$)
+                   - **Class C:** Cumulative Sales $90\% - 98\%$ (next $8\%$)
+                   - **Class D:** Cumulative Sales $> 98\%$ (trailing $2\%$)
 
                 2. **Transaction Velocity Dimension — Hits Pareto Thresholds:**
-                   - **Class A:** Cumulative Hits $\le 70\%$ (Fast movers / High pick frequency lines)
-                   - **Class B:** Cumulative Hits $70\% - 90\%$ (Next 20% of picks / Moderate pick frequency)
-                   - **Class C:** Cumulative Hits $90\% - 98\%$ (Next 8% of picks / Slow pick frequency)
-                   - **Class D:** Cumulative Hits $> 98\%$ (Trailing 2% / Dead stock / Rare picks)
+                   - Sorted by `Hits` descending; cumulative hits share determines class:
+                   - **Class A:** Cumulative Hits $\le 70\%$ (includes the item crossing $70\%$)
+                   - **Class B:** Cumulative Hits $70\% - 90\%$ (next $20\%$)
+                   - **Class C:** Cumulative Hits $90\% - 98\%$ (next $8\%$)
+                   - **Class D:** Cumulative Hits $> 98\%$ (trailing $2\%$)
 
-                3. **Multi-Attribute Composite Scoring Formula:**
+                3. **Multi-Attribute Composite Scoring Formula (Final Multicriteria Class):**
                    $$\text{Composite Score}_i = 0.50 \times \left(\frac{\text{Sales}_i}{\sum \text{Sales}}\right) + 0.50 \times \left(\frac{\text{Hits}_i}{\sum \text{Hits}}\right)$$
                    - Equal weighting ($50\%$ Sales contribution $+ 50\%$ Hits contribution).
-                   - Items are sorted by Composite Score descending and assigned to **Final Multicriteria Class** using the standard Pareto cumulative cutoffs ($\le 70\% \to \text{A}$, $70\%-90\% \to \text{B}$, $90\%-98\% \to \text{C}$, $> 98\% \to \text{D}$).
+                   - Items are sorted by Composite Score descending and assigned to **Final Multicriteria Class** using the same cumulative cutoffs ($\le 70\% \to \text{A}$, $70\%-90\% \to \text{B}$, $90\%-98\% \to \text{C}$, $> 98\% \to \text{D}$).
 
                 4. **2D Operational Cross-Classification Matrix (`Matrix Class`):**
                    - Combines individual `Sales Class` and `Hits Class` (e.g. `AA`, `AB`, `AD`, `DA`, `DD`) for warehouse slotting, cycle count frequencies, and replenishment review policies.
                 """)
+                st.info(
+                    "ℹ️ **Methodology Note:** Existing thresholds (70% / 90% / 98%) and equal weights (50% / 50%) have been "
+                    "preserved without assuming new rules. If your assignment specifies a different cutoff scheme or a "
+                    "lookup-matrix mapping from `Sales Class × Hits Class` to final ABCD class, verify against the 2D Matrix tab."
+                )
 
             tot_portfolio_sales = float(df_classified["_Sales_Numeric"].sum())
             tot_portfolio_hits = float(df_classified["_Hits_Numeric"].sum())
@@ -430,24 +777,21 @@ if uploaded_file is not None:
             ])
 
             with tab_summary:
-                # Grouped summary table
-                summary_records = []
-                for cls_label in ["A", "B", "C", "D"]:
-                    sub = df_classified[df_classified["Multicriteria Class"] == cls_label]
-                    cls_items = len(sub)
-                    cls_sales_val = float(sub["_Sales_Numeric"].sum())
-                    cls_hits_val = float(sub["_Hits_Numeric"].sum())
-                    summary_records.append({
-                        "Class": cls_label,
-                        "Item Count": cls_items,
-                        "% of Items": f"{(cls_items / n_items * 100):.1f}%",
-                        "Total Sales ($)": f"${cls_sales_val:,.2f}",
-                        "% of Sales": f"{(cls_sales_val / tot_portfolio_sales * 100 if tot_portfolio_sales > 0 else 0.0):.1f}%",
-                        "Total Hits": f"{cls_hits_val:,.0f}",
-                        "% of Hits": f"{(cls_hits_val / tot_portfolio_hits * 100 if tot_portfolio_hits > 0 else 0.0):.1f}%"
-                    })
-                df_summary = pd.DataFrame(summary_records)
+                # Grouped summary table (Final Multicriteria Class with Total verification row)
+                st.markdown("##### Final Multicriteria ABCD Category Summary")
+                df_summary = summarize_abcd_classification(df_classified, class_col="Multicriteria Class", include_total=True)
                 st.dataframe(df_summary, width="stretch")
+
+                # Side-by-side single-criterion summaries for complete auditability
+                sub_col1, sub_col2 = st.columns(2)
+                with sub_col1:
+                    st.markdown("##### Individual Sales ($) ABCD Summary")
+                    df_sales_summary = summarize_abcd_classification(df_classified, class_col="Sales Class", include_total=True)
+                    st.dataframe(df_sales_summary[["Class", "Item Count", "% of Items", "Total Sales ($)", "% of Sales"]], width="stretch")
+                with sub_col2:
+                    st.markdown("##### Individual Hits ABCD Summary")
+                    df_hits_summary = summarize_abcd_classification(df_classified, class_col="Hits Class", include_total=True)
+                    st.dataframe(df_hits_summary[["Class", "Item Count", "% of Items", "Total Hits", "% of Hits"]], width="stretch")
 
                 # Charts
                 chart_col1, chart_col2 = st.columns(2)
@@ -487,20 +831,39 @@ if uploaded_file is not None:
                 """)
 
             with tab_table:
-                st.markdown("##### Enriched Inventory Dataset")
-                filter_choice = st.radio(
-                    "Filter by Multicriteria Class:",
-                    ["All", "A", "B", "C", "D"],
-                    horizontal=True
-                )
+                st.markdown("##### Enriched Inventory Dataset (Individual & Final Multicriteria Classifications)")
+                ctrl_c1, ctrl_c2 = st.columns([1.2, 1.0])
+                with ctrl_c1:
+                    filter_choice = st.radio(
+                        "Filter by Final Multicriteria Class:",
+                        ["All", "A", "B", "C", "D"],
+                        horizontal=True
+                    )
+                with ctrl_c2:
+                    sort_choice = st.selectbox(
+                        "Sort Items By:",
+                        [
+                            "Original Order",
+                            "Sales ($) Descending",
+                            "Hits Descending",
+                            "Composite Score Descending"
+                        ],
+                        index=0
+                    )
 
                 df_view = df_classified if filter_choice == "All" else df_classified[df_classified["Multicriteria Class"] == filter_choice]
+                if sort_choice == "Sales ($) Descending":
+                    df_view = df_view.sort_values(by="_Sales_Numeric", ascending=False, kind="mergesort")
+                elif sort_choice == "Hits Descending":
+                    df_view = df_view.sort_values(by="_Hits_Numeric", ascending=False, kind="mergesort")
+                elif sort_choice == "Composite Score Descending":
+                    df_view = df_view.sort_values(by="Composite Score", ascending=False, kind="mergesort")
 
                 # Prepare clean display DataFrame
                 cols_to_show = [
                     "Item Number", "Item Name", "UoM", sales_col, "Hits",
                     "Sales Class", "Hits Class", "Multicriteria Class", "Matrix Class",
-                    "Cumulative Sales %", "Cumulative Hits %"
+                    "Cumulative Sales %", "Cumulative Hits %", "Cumulative Composite %"
                 ]
                 existing_cols_to_show = [c for c in cols_to_show if c in df_view.columns]
                 df_display = df_view[existing_cols_to_show].copy()
@@ -510,6 +873,8 @@ if uploaded_file is not None:
                 df_display["Hits"] = df_view["_Hits_Numeric"].apply(lambda x: f"{x:,.0f}")
                 df_display["Cumulative Sales %"] = df_view["Cumulative Sales %"].apply(lambda x: f"{x:.2f}%")
                 df_display["Cumulative Hits %"] = df_view["Cumulative Hits %"].apply(lambda x: f"{x:.2f}%")
+                if "Cumulative Composite %" in df_display.columns:
+                    df_display["Cumulative Composite %"] = df_view["Cumulative Composite %"].apply(lambda x: f"{x:.2f}%")
 
                 st.dataframe(df_display, width="stretch")
 
@@ -610,6 +975,7 @@ model = st.selectbox(
         "Safety Stock and Reorder Point",
         "Fixed-Period Review",
         "Newsvendor Model",
+        "Multicriteria Inventory Classification",
         "🤖 AI Natural Language Decision Agent"
     ],
     index=0
@@ -625,20 +991,41 @@ st.divider()
 if model == "Economic Order Quantity (EOQ)":
     st.header("📦 Economic Order Quantity (EOQ) Calculator")
     st.write(
-        "Find the optimal order quantity ($Q^*$) that minimizes the total annual inventory cost "
-        "by balancing setup/ordering costs with inventory holding costs."
+        "Find the optimal order quantity ($Q^* = \\sqrt{\\frac{2DS}{H}}$) that minimizes the total annual inventory cost "
+        "by converting demand and holding costs into consistent **annual** units before calculation."
     )
+
+    period_label_to_key = {
+        "Annual (per year)": "annual",
+        "Monthly (per month)": "monthly",
+        "Weekly (per week)": "weekly",
+        "Daily (per day)": "daily",
+    }
+    period_short_unit = {
+        "annual": "year",
+        "monthly": "month",
+        "weekly": "week",
+        "daily": "day",
+    }
 
     col1, col2, col3 = st.columns([1.1, 1.1, 1.0])
 
     with col1:
         st.subheader("1. Demand & Ordering")
-        annual_demand = st.number_input(
-            "Annual Demand (D, units/year)",
-            min_value=1.0,
-            value=12000.0,
-            step=500.0,
-            help="Total annual customer demand in physical units."
+        demand_period_label = st.selectbox(
+            "Demand Time Unit",
+            list(period_label_to_key.keys()),
+            index=0,
+            help="Select whether your demand input is daily, weekly, monthly, or annual."
+        )
+        demand_period_key = period_label_to_key[demand_period_label]
+        demand_unit_short = period_short_unit[demand_period_key]
+        raw_demand = st.number_input(
+            f"Demand (units/{demand_unit_short})",
+            min_value=0.01,
+            value=12000.0 if demand_period_key == "annual" else (1000.0 if demand_period_key == "monthly" else (250.0 if demand_period_key == "weekly" else 40.0)),
+            step=100.0 if demand_period_key in ("annual", "monthly") else 10.0,
+            help=f"Customer demand in physical units per {demand_unit_short}."
         )
         ordering_cost = st.number_input(
             "Ordering / Setup Cost (S, $ per order)",
@@ -652,21 +1039,30 @@ if model == "Economic Order Quantity (EOQ)":
         st.subheader("2. Holding / Carrying Cost")
         holding_mode = st.radio(
             "Holding Cost Specification",
-            ["Fixed Holding Cost ($/unit/year)", "Percentage of Unit Purchase Price (%)"],
+            ["Fixed Holding Cost ($/unit)", "Percentage of Unit Purchase Price (%)"],
             help="Specify carrying cost as either a fixed dollar amount per unit or a percentage of purchase price."
         )
+        holding_period_label = st.selectbox(
+            "Holding Cost Time Unit",
+            list(period_label_to_key.keys()),
+            index=0,
+            help="Select the time period for your holding cost input (automatically annualized before EOQ)."
+        )
+        holding_period_key = period_label_to_key[holding_period_label]
+        holding_unit_short = period_short_unit[holding_period_key]
 
         unit_cost = None
         holding_cost_rate = None
         holding_cost_per_unit = None
 
-        if holding_mode == "Fixed Holding Cost ($/unit/year)":
+        if holding_mode == "Fixed Holding Cost ($/unit)":
             holding_cost_per_unit = st.number_input(
-                "Holding Cost per Unit (H, $/unit/year)",
-                min_value=0.01,
+                f"Holding Cost per Unit (H, $/unit/{holding_unit_short})",
+                min_value=0.0001,
                 value=4.0,
-                step=0.5,
-                help="Annual capital, warehousing, insurance, and obsolescence expense per unit."
+                step=0.25,
+                format="%.4f",
+                help=f"Capital, warehousing, insurance, and obsolescence expense per unit per {holding_unit_short}."
             )
         else:
             unit_cost = st.number_input(
@@ -677,12 +1073,12 @@ if model == "Economic Order Quantity (EOQ)":
                 help="Purchase cost paid per unit to the supplier."
             )
             holding_rate_pct = st.number_input(
-                "Annual Holding Rate (h, % of unit price)",
-                min_value=0.1,
+                f"Holding Rate (h, % of unit price per {holding_unit_short})",
+                min_value=0.01,
                 max_value=100.0,
                 value=20.0,
                 step=1.0,
-                help="Annual carrying cost rate as a percentage of unit purchase cost."
+                help=f"Carrying cost rate as a percentage of unit purchase cost per {holding_unit_short}."
             )
             holding_cost_rate = holding_rate_pct / 100.0
 
@@ -698,30 +1094,49 @@ if model == "Economic Order Quantity (EOQ)":
         work_days = st.number_input(
             "Operating Days per Year",
             min_value=1.0,
-            max_value=365.0,
+            max_value=366.0,
             value=365.0,
             step=5.0,
-            help="Annual operating or business days (default: 365)."
+            help="Annual operating or business days used for daily-to-annual conversion and cycle time (e.g., 365 calendar or 250 business days)."
         )
+        st.caption("Standard annualization factors: **12 months/yr**, **52 weeks/yr**, and **Operating Days/yr** above.")
+
+    # Live Unit Conversion Preview when non-annual inputs are selected
+    d_factor_prev = get_annualization_factor(demand_period_key, work_days=work_days)
+    h_factor_prev = get_annualization_factor(holding_period_key, work_days=work_days)
+    if demand_period_key != "annual" or holding_period_key != "annual":
+        preview_parts = []
+        if demand_period_key != "annual":
+            preview_parts.append(
+                f"Demand: **{raw_demand:,.2f} units/{demand_unit_short} × {d_factor_prev:g} = {raw_demand * d_factor_prev:,.2f} units/year**"
+            )
+        if holding_period_key != "annual":
+            raw_h_prev = holding_cost_per_unit if holding_cost_per_unit is not None else (holding_cost_rate * unit_cost)
+            preview_parts.append(
+                f"Holding Cost: **${raw_h_prev:,.4f}/unit/{holding_unit_short} × {h_factor_prev:g} = ${raw_h_prev * h_factor_prev:,.4f}/unit/year**"
+            )
+        st.info("🔄 **Automatic Annual Unit Conversion:** " + " | ".join(preview_parts))
 
     if st.button("Calculate EOQ", type="primary", width="stretch"):
         try:
-            # Deterministic execution via inventory_tools.py
+            # Deterministic execution via inventory_tools.py (converts demand & holding cost to annual units)
             result = calculate_eoq(
-                annual_demand=annual_demand,
+                annual_demand=raw_demand,
                 ordering_cost=ordering_cost,
                 holding_cost_per_unit=holding_cost_per_unit,
                 holding_cost_rate=holding_cost_rate,
                 unit_cost=unit_cost,
                 lead_time_days=lead_time_days if lead_time_days > 0 else None,
-                work_days=work_days
+                work_days=work_days,
+                demand_period=demand_period_key,
+                holding_cost_period=holding_period_key,
             )
 
             st.markdown(
                 f'<div class="rec-box">'
-                f'<h4>🎯 Executive Recommendation</h4>'
-                f'<b>Order {result.optimal_order_quantity:,.0f} units</b> per replenishment order '
-                f'(approx. <b>{result.orders_per_year:.1f} orders/year</b>). '
+                f'<h4>🎯 Executive Recommendation (Final Answer)</h4>'
+                f'<b>Order {result.optimal_order_quantity:,.2f} units (≈ {round(result.optimal_order_quantity):,} units)</b> per replenishment order '
+                f'(approx. <b>{result.orders_per_year:.2f} orders/year</b>). '
                 f'Total annual inventory policy cost is <b>${result.total_inventory_cost:,.2f}</b>.'
                 f'</div>',
                 unsafe_allow_html=True
@@ -729,7 +1144,7 @@ if model == "Economic Order Quantity (EOQ)":
 
             # Key Performance Indicators
             kpi1, kpi2, kpi3, kpi4 = st.columns(4)
-            kpi1.metric("Optimal Batch Size (Q*)", f"{result.optimal_order_quantity:,.1f} units", f"{round(result.optimal_order_quantity)} units")
+            kpi1.metric("Optimal Batch Size (Q*)", f"{result.optimal_order_quantity:,.2f} units", f"{round(result.optimal_order_quantity):,} rounded")
             kpi2.metric("Total Inventory Cost", f"${result.total_inventory_cost:,.2f}")
             kpi3.metric("Annual Ordering Cost", f"${result.annual_ordering_cost:,.2f}")
             kpi4.metric("Annual Holding Cost", f"${result.annual_holding_cost:,.2f}")
@@ -743,29 +1158,83 @@ if model == "Economic Order Quantity (EOQ)":
             elif result.total_acquisition_cost is not None:
                 kpi8.metric("Total Acquisition Cost", f"${result.total_acquisition_cost:,.2f}")
 
-            # Cost Sensitivity Chart
+            # Original vs Converted Annual Inputs
+            st.subheader("🔄 Original Inputs vs. Converted Annual Inputs")
+            orig_col, conv_col = st.columns(2)
+            with orig_col:
+                orig_h_val = result.original_holding_cost if result.original_holding_cost is not None else result.holding_cost_per_unit
+                orig_rows = [
+                    {"Input Parameter": "Demand", "Original Value": f"{result.original_demand:,.2f} units / {period_short_unit[result.demand_period]}"},
+                    {"Input Parameter": "Ordering / Setup Cost (S)", "Original Value": f"${result.ordering_cost:,.2f} / order"},
+                    {"Input Parameter": "Holding Cost per Unit", "Original Value": f"${orig_h_val:,.4f} / unit / {period_short_unit[result.holding_cost_period]}"},
+                    {"Input Parameter": "Operating Days per Year", "Original Value": f"{work_days:g} days/year"},
+                ]
+                if unit_cost is not None and holding_cost_rate is not None:
+                    orig_rows.append({"Input Parameter": "Unit Cost & Holding Rate", "Original Value": f"${unit_cost:,.2f} × {holding_cost_rate*100:.2f}% / {period_short_unit[result.holding_cost_period]}"})
+                st.markdown("**Original Inputs**")
+                st.table(pd.DataFrame(orig_rows))
+
+            with conv_col:
+                d_fac = result.converted_inputs.get("demand_annualization_factor", 1.0)
+                h_fac = result.converted_inputs.get("holding_annualization_factor", 1.0)
+                conv_rows = [
+                    {
+                        "Annualized Parameter": "Annual Demand (D)",
+                        "Conversion": f"{result.original_demand:,.2f} × {d_fac:g}",
+                        "Annual Value": f"{result.annual_demand:,.2f} units/year"
+                    },
+                    {
+                        "Annualized Parameter": "Ordering Cost (S)",
+                        "Conversion": "Per order (invariant)",
+                        "Annual Value": f"${result.ordering_cost:,.2f} / order"
+                    },
+                    {
+                        "Annualized Parameter": "Annual Holding Cost (H)",
+                        "Conversion": f"${orig_h_val:,.4f} × {h_fac:g}",
+                        "Annual Value": f"${result.holding_cost_per_unit:,.4f} / unit/year"
+                    },
+                ]
+                st.markdown("**Converted Annual Inputs (Consistent Time Units)**")
+                st.table(pd.DataFrame(conv_rows))
+
+            # Cost Sensitivity Chart (strictly using annualized demand D)
             st.subheader("📊 Inventory Cost Trade-Off Curve")
             q_vals = np.linspace(max(10, result.optimal_order_quantity * 0.2), result.optimal_order_quantity * 2.5, 60)
             h_eff = result.holding_cost_per_unit
+            d_eff = result.annual_demand
             df_costs = pd.DataFrame({
                 "Order Quantity (Q)": q_vals,
-                "Annual Ordering Cost ($)": (annual_demand / q_vals) * ordering_cost,
+                "Annual Ordering Cost ($)": (d_eff / q_vals) * ordering_cost,
                 "Annual Holding Cost ($)": (q_vals / 2.0) * h_eff,
-                "Total Annual Cost ($)": ((annual_demand / q_vals) * ordering_cost) + ((q_vals / 2.0) * h_eff)
+                "Total Annual Cost ($)": ((d_eff / q_vals) * ordering_cost) + ((q_vals / 2.0) * h_eff)
             }).set_index("Order Quantity (Q)")
             st.line_chart(df_costs)
 
-            # Technical Details & Verification
-            tab1, tab2, tab3 = st.tabs(["📐 Mathematical Derivation", "✅ Verification Audit", "📋 Model Assumptions"])
+            # Technical Details, Formula, Intermediate Calculations & Verification
+            tab1, tab2, tab3 = st.tabs(["📐 Formula & Intermediate Calculations", "✅ Verification Audit", "📋 Model Assumptions"])
             with tab1:
+                st.latex(r"Q^* = \sqrt{\frac{2 \cdot D \cdot S}{H}}")
+                num_2ds = result.intermediate_calculations.get("numerator_2DS", 2.0 * result.annual_demand * result.ordering_cost)
+                ratio_2ds_h = result.intermediate_calculations.get("ratio_2DS_over_H", num_2ds / result.holding_cost_per_unit)
                 st.code(
-                    f"Optimal Order Quantity (EOQ):\n"
-                    f"  Q* = sqrt((2 * D * S) / H)\n"
-                    f"     = sqrt((2 * {result.annual_demand:,.0f} * ${result.ordering_cost:,.2f}) / ${result.holding_cost_per_unit:,.2f})\n"
-                    f"     = {result.optimal_order_quantity:,.2f} units\n\n"
-                    f"Annual Ordering Cost = (D / Q*) * S = ({result.annual_demand:,.0f} / {result.optimal_order_quantity:,.2f}) * ${result.ordering_cost:,.2f} = ${result.annual_ordering_cost:,.2f}\n"
-                    f"Annual Holding Cost  = (Q* / 2) * H = ({result.optimal_order_quantity:,.2f} / 2) * ${result.holding_cost_per_unit:,.2f} = ${result.annual_holding_cost:,.2f}\n"
-                    f"Total Inventory Cost = Annual Ordering Cost + Annual Holding Cost = ${result.total_inventory_cost:,.2f}",
+                    f"1. Consistent Annual Inputs:\n"
+                    f"   D = {result.annual_demand:,.2f} units/year\n"
+                    f"   S = ${result.ordering_cost:,.2f} per order\n"
+                    f"   H = ${result.holding_cost_per_unit:,.4f} per unit/year\n\n"
+                    f"2. Intermediate Calculations:\n"
+                    f"   2 * D * S       = 2 * {result.annual_demand:,.2f} * ${result.ordering_cost:,.2f} = {num_2ds:,.2f}\n"
+                    f"   (2 * D * S) / H = {num_2ds:,.2f} / {result.holding_cost_per_unit:,.4f} = {ratio_2ds_h:,.2f}\n"
+                    f"   Q*              = sqrt({ratio_2ds_h:,.2f}) = {result.optimal_order_quantity:,.4f} units\n\n"
+                    f"3. Annual Cost Breakdown & Operating Cadence:\n"
+                    f"   Annual Ordering Cost = (D / Q*) * S = ({result.annual_demand:,.2f} / {result.optimal_order_quantity:,.4f}) * ${result.ordering_cost:,.2f} = ${result.annual_ordering_cost:,.2f}\n"
+                    f"   Annual Holding Cost  = (Q* / 2) * H = ({result.optimal_order_quantity:,.4f} / 2) * ${result.holding_cost_per_unit:,.4f} = ${result.annual_holding_cost:,.2f}\n"
+                    f"   Total Inventory Cost = ${result.annual_ordering_cost:,.2f} + ${result.annual_holding_cost:,.2f} = ${result.total_inventory_cost:,.2f}\n"
+                    f"   Orders per Year (N)  = {result.orders_per_year:,.2f} orders/year\n"
+                    f"   Cycle Time (T)       = {result.cycle_time_days:,.1f} operating days ({result.cycle_time_years*52:,.2f} weeks)\n"
+                    f"   Average Cycle Stock  = Q* / 2 = {result.average_cycle_inventory:,.2f} units\n\n"
+                    f"4. Final Answer:\n"
+                    f"   Optimal Order Quantity Q* = {result.optimal_order_quantity:,.2f} units (Rounded: {round(result.optimal_order_quantity):,} units)\n"
+                    f"   Total Annual Inventory Cost = ${result.total_inventory_cost:,.2f}",
                     language="text"
                 )
             with tab2:
@@ -929,50 +1398,66 @@ elif model == "Quantity Discount Model":
 elif model == "Safety Stock and Reorder Point":
     st.header("🛡️ Safety Stock & Reorder Point (Continuous Review)")
     st.write(
-        "Determine the Reorder Point ($ROP = d \\cdot L + SS$) and buffer safety stock to protect against stockouts "
-        "across all **4 demand and lead-time uncertainty regimes**."
+        "Determine the Reorder Point ($ROP = d \\cdot L + SS$) and buffer safety stock across all "
+        "**4 demand and lead-time uncertainty regimes**, with automatic time-unit harmonization."
     )
 
     col1, col2, col3 = st.columns([1.1, 1.1, 1.0])
 
     with col1:
         st.subheader("1. Demand Dynamics")
-        time_unit = st.selectbox("Planning Time Unit", ["days", "weeks", "months"], index=0)
-        unit_singular = time_unit[:-1]
+        demand_time_unit = st.selectbox("Demand Time Unit", ["days", "weeks", "months", "years"], index=0)
+        d_unit_singular = demand_time_unit[:-1]
         mean_demand = st.number_input(
-            f"Average Demand per {unit_singular} (d)",
+            f"Average Demand per {d_unit_singular} (d)",
             min_value=0.0,
             value=100.0,
             step=10.0,
-            help="Expected mean demand per period."
+            help=f"Expected mean demand per {d_unit_singular}."
         )
         std_demand = st.number_input(
-            f"Demand Std Dev per {unit_singular} (σ_d)",
+            f"Demand Std Dev per {d_unit_singular} (σ_d)",
             min_value=0.0,
             value=20.0,
             step=1.0,
-            help="Set to 0 if demand is constant/deterministic."
+            help=f"Standard deviation of demand per {d_unit_singular}. Set to 0 if demand is constant."
         )
 
     with col2:
         st.subheader("2. Lead-Time Dynamics")
+        lead_time_unit = st.selectbox(
+            "Lead-Time Unit",
+            ["days", "weeks", "months", "years"],
+            index=0,
+            help="Can differ from Demand Time Unit; lead time and its std dev will be converted automatically."
+        )
+        lead_time_mode = st.radio(
+            "Lead-Time Behavior",
+            ["Variable Lead Time (σ_L > 0)", "Constant Lead Time (σ_L = 0)"],
+            horizontal=False,
+            help="Select Constant if supplier delivery time is fixed (σ_L = 0), or Variable if delivery time fluctuates."
+        )
         lead_time = st.number_input(
-            f"Average Lead Time ({time_unit}) (L)",
+            f"Average Lead Time ({lead_time_unit}) (L)",
             min_value=0.0,
             value=4.0,
             step=0.5,
-            help="Replenishment lead time duration."
+            help=f"Average replenishment lead time in {lead_time_unit}."
         )
-        std_lead_time = st.number_input(
-            f"Lead-Time Std Dev ({time_unit}) (σ_L)",
-            min_value=0.0,
-            value=1.0,
-            step=0.2,
-            help="Set to 0 if lead time is constant/deterministic."
-        )
+        if lead_time_mode == "Variable Lead Time (σ_L > 0)":
+            std_lead_time = st.number_input(
+                f"Lead-Time Std Dev ({lead_time_unit}) (σ_L)",
+                min_value=0.0,
+                value=1.0,
+                step=0.1,
+                help=f"Standard deviation of replenishment lead time in {lead_time_unit}."
+            )
+        else:
+            std_lead_time = 0.0
+            st.caption("Lead-Time Std Dev (σ_L) is fixed at **0.0** for Constant Lead Time.")
 
     with col3:
-        st.subheader("3. Service Level Target")
+        st.subheader("3. Service Level & Unit Settings")
         service_level = st.slider(
             "Cycle Service Level (CSL)",
             min_value=0.50,
@@ -982,6 +1467,7 @@ elif model == "Safety Stock and Reorder Point":
             format="%.3f",
             help="Probability of zero stockouts during a replenishment cycle."
         )
+        st.caption(f"Corresponding Standard Normal Z-Score: **Z = {normal_ppf(service_level):.4f}**")
         order_quantity = st.number_input(
             "Order Quantity Q (optional, for Fill Rate)",
             min_value=0.0,
@@ -990,17 +1476,50 @@ elif model == "Safety Stock and Reorder Point":
             help="Batch size Q to evaluate Type 2 Service Level (Fill Rate)."
         )
 
-    # Dynamic Uncertainty Regime Preview Badge
-    if std_demand == 0.0 and std_lead_time == 0.0:
-        regime_label = "Regime 1: Constant Demand & Constant Lead Time (Zero Safety Stock)"
-    elif std_demand > 0.0 and std_lead_time == 0.0:
-        regime_label = "Regime 2: Variable Demand & Constant Lead Time (σ_LT = σ_d * √L)"
-    elif std_demand == 0.0 and std_lead_time > 0.0:
-        regime_label = "Regime 3: Constant Demand & Variable Lead Time (σ_LT = d * σ_L)"
+        # Unit conversion assumptions (editable whenever demand & lead-time units differ)
+        days_per_week = 7.0
+        days_per_month = 30.0
+        days_per_year = 365.0
+        if demand_time_unit != lead_time_unit:
+            week_regime = st.selectbox(
+                "Operating Days per Week (for conversion)",
+                ["7 days/week (Calendar Week)", "5 days/week (Business Week)"],
+                index=0,
+                help="Choose 5 days/week for business-day operations or 7 days/week for continuous calendar operations."
+            )
+            days_per_week = 5.0 if "5 days" in week_regime else 7.0
+            if "months" in (demand_time_unit, lead_time_unit):
+                days_per_month = st.number_input("Days per Month", min_value=1.0, max_value=31.0, value=30.0, step=1.0)
+            if "years" in (demand_time_unit, lead_time_unit):
+                days_per_year = st.number_input("Days per Year", min_value=1.0, max_value=366.0, value=365.0, step=5.0)
+
+    # Dynamic Uncertainty Regime & Conversion Preview Banner
+    conv_factor_prev = get_time_unit_conversion_factor(
+        from_unit=lead_time_unit,
+        to_unit=demand_time_unit,
+        days_per_week=days_per_week,
+        days_per_month=days_per_month,
+        days_per_year=days_per_year,
+    )
+    lt_conv_prev = lead_time * conv_factor_prev
+    slt_conv_prev = std_lead_time * conv_factor_prev
+
+    if std_demand == 0.0 and slt_conv_prev == 0.0:
+        regime_label = "Regime 1: Constant Demand & Constant Lead Time (Zero Safety Stock; ROP = d × L)"
+    elif std_demand > 0.0 and slt_conv_prev == 0.0:
+        regime_label = "Regime 2: Variable Demand & Constant Lead Time (σ_LT = σ_d × √L)"
+    elif std_demand == 0.0 and slt_conv_prev > 0.0:
+        regime_label = "Regime 3: Constant Demand & Variable Lead Time (σ_LT = d × σ_L)"
     else:
-        regime_label = "Regime 4: Variable Demand & Variable Lead Time (σ_LT = √(L*σ_d² + d²*σ_L²))"
+        regime_label = "Regime 4: Variable Demand & Variable Lead Time (σ_LT = √(L·σ_d² + d²·σ_L²))"
 
     st.info(f"**Detected Uncertainty Scenario:** {regime_label}")
+    if demand_time_unit != lead_time_unit:
+        st.info(
+            f"🔄 **Time-Unit Alignment Preview (to `{demand_time_unit}`):** "
+            f"L = {lead_time:g} {lead_time_unit} × {conv_factor_prev:.4g} = **{lt_conv_prev:.4g} {demand_time_unit}** | "
+            f"σ_L = {std_lead_time:g} {lead_time_unit} × {conv_factor_prev:.4g} = **{slt_conv_prev:.4g} {demand_time_unit}**"
+        )
 
     if st.button("Calculate Safety Stock & ROP", type="primary", width="stretch"):
         try:
@@ -1010,15 +1529,20 @@ elif model == "Safety Stock and Reorder Point":
                 service_level=service_level,
                 std_demand=std_demand,
                 std_lead_time=std_lead_time,
-                time_unit=time_unit,
-                order_quantity=order_quantity if order_quantity > 0 else None
+                time_unit=demand_time_unit,
+                demand_time_unit=demand_time_unit,
+                lead_time_unit=lead_time_unit,
+                days_per_week=days_per_week,
+                days_per_month=days_per_month,
+                days_per_year=days_per_year,
+                order_quantity=order_quantity if order_quantity > 0 else None,
             )
 
             st.markdown(
                 f'<div class="rec-box">'
                 f'<h4>🎯 Executive Recommendation</h4>'
-                f'Set the <b>Reorder Point (ROP) to {result.reorder_point:,.1f} units</b> '
-                f'(incorporating <b>{result.safety_stock:,.1f} units of Safety Stock</b>) '
+                f'Set the <b>Reorder Point (ROP) to {result.reorder_point:,.2f} units (≈ {math.ceil(result.reorder_point):,} units rounded up)</b> '
+                f'(incorporating <b>{result.safety_stock:,.2f} units of Safety Stock</b>, Z = <b>{result.z_score:.4f}</b>) '
                 f'to achieve a <b>{result.service_level*100:.1f}% Cycle Service Level</b>. '
                 f'Reorder immediately when inventory drops to this threshold.'
                 f'</div>',
@@ -1027,20 +1551,46 @@ elif model == "Safety Stock and Reorder Point":
 
             # Key Metrics
             r1, r2, r3, r4 = st.columns(4)
-            r1.metric("Reorder Point (ROP)", f"{result.reorder_point:,.1f} units", f"{round(result.reorder_point)} rounded")
-            r2.metric("Safety Stock Buffer", f"{result.safety_stock:,.1f} units")
-            r3.metric("Expected Lead-Time Demand", f"{result.lead_time_demand_mean:,.1f} units", f"d * L")
-            r4.metric("Lead-Time Demand Std Dev", f"{result.lead_time_demand_std:,.2f} units", f"σ_LT")
+            r1.metric("Reorder Point (ROP)", f"{result.reorder_point:,.2f} units", f"Ceil: {math.ceil(result.reorder_point):,} units")
+            r2.metric("Safety Stock Buffer (SS)", f"{result.safety_stock:,.2f} units", f"Ceil: {math.ceil(result.safety_stock):,} units")
+            r3.metric("Service-Level Z-Score", f"{result.z_score:.4f}", f"{result.service_level*100:.1f}% CSL")
+            r4.metric("Lead-Time Demand Std Dev (σ_LT)", f"{result.lead_time_demand_std:,.2f} units")
 
             r5, r6, r7, r8 = st.columns(4)
-            r5.metric("Target Service Level (CSL)", f"{result.service_level*100:.1f}%", f"Z = {result.z_score:.4f}")
+            r5.metric("Expected Lead-Time Demand (μ_LTD)", f"{result.lead_time_demand_mean:,.2f} units", f"d × L ({result.time_unit})")
             r6.metric("Stockout Risk per Cycle", f"{result.stockout_risk:.1f}%")
             if result.fill_rate is not None:
                 r7.metric("Item Fill Rate (Type 2 SL)", f"{result.fill_rate*100:.2f}%")
                 r8.metric("Exp. Shortage per Cycle", f"{result.expected_shortage_per_cycle:,.2f} units")
             else:
-                r7.metric("Uncertainty Type", result.uncertainty_type)
-                r8.metric("Safety Stock Coverage", f"{(result.safety_stock / (result.mean_demand_per_period or 1)):.1f} {time_unit}")
+                r7.metric("Uncertainty Regime", result.uncertainty_type)
+                r8.metric("Safety Stock Coverage", f"{(result.safety_stock / (result.mean_demand_per_period or 1)):.2f} {result.time_unit}")
+
+            # Original vs Converted Inputs Table
+            st.subheader("🔄 Original Inputs vs. Converted Consistent Inputs")
+            rop_c1, rop_c2 = st.columns(2)
+            with rop_c1:
+                st.markdown("**Original Inputs**")
+                orig_rop_rows = [
+                    {"Parameter": "Average Demand (d)", "Value": f"{mean_demand:,.2f} units / {d_unit_singular}"},
+                    {"Parameter": "Demand Std Dev (σ_d)", "Value": f"{std_demand:,.2f} units / {d_unit_singular}"},
+                    {"Parameter": "Average Lead Time (L)", "Value": f"{lead_time:g} {lead_time_unit}"},
+                    {"Parameter": "Lead-Time Std Dev (σ_L)", "Value": f"{std_lead_time:g} {lead_time_unit}"},
+                    {"Parameter": "Cycle Service Level (CSL)", "Value": f"{service_level*100:.2f}% (Z = {result.z_score:.4f})"},
+                ]
+                st.table(pd.DataFrame(orig_rop_rows))
+
+            with rop_c2:
+                st.markdown(f"**Converted Consistent Inputs (All in `{result.time_unit}`)**")
+                lt_fac = result.converted_inputs.get("lead_time_conversion_factor", 1.0)
+                conv_rop_rows = [
+                    {"Parameter": f"Mean Demand (d)", "Converted Value": f"{result.mean_demand_per_period:,.2f} units / {result.time_unit[:-1]}"},
+                    {"Parameter": f"Demand Std Dev (σ_d)", "Converted Value": f"{result.std_demand_per_period:,.2f} units / {result.time_unit[:-1]}"},
+                    {"Parameter": f"Lead Time (L)", "Converted Value": f"{result.mean_lead_time:,.4g} {result.time_unit} (factor = {lt_fac:.4g})"},
+                    {"Parameter": f"Lead-Time Std Dev (σ_L)", "Converted Value": f"{result.std_lead_time:,.4g} {result.time_unit} (factor = {lt_fac:.4g})"},
+                    {"Parameter": "Service-Level Z-Score", "Converted Value": f"{result.z_score:.4f}"},
+                ]
+                st.table(pd.DataFrame(conv_rop_rows))
 
             # Normal Distribution Density Chart
             if result.lead_time_demand_std > 0:
@@ -1054,21 +1604,25 @@ elif model == "Safety Stock and Reorder Point":
                     "Probability Density": pdf_vals
                 }).set_index("Lead Time Demand")
                 st.line_chart(df_dist)
-                st.caption(f"Mean Demand during Lead Time = {mu_ltd:,.1f} | Reorder Point = {result.reorder_point:,.1f} (Z = {result.z_score:.2f})")
+                st.caption(f"Mean Demand during Lead Time = {mu_ltd:,.2f} | Reorder Point = {result.reorder_point:,.2f} (Z = {result.z_score:.4f})")
 
-            # Mathematical Details
-            tab1, tab2, tab3 = st.tabs(["📐 Mathematical Derivation", "✅ Verification Audit", "📋 Model Assumptions"])
+            # Mathematical Details & Explicit Assumptions
+            tab1, tab2, tab3 = st.tabs(["📐 Formula & Mathematical Derivation", "✅ Verification Audit", "📋 Model Assumptions"])
             with tab1:
+                st.markdown(f"**Active Uncertainty Regime:** {result.uncertainty_type}")
                 st.code(
-                    f"1. Expected Lead-Time Demand:\n"
-                    f"   mu_LTD = d * L = {result.mean_demand_per_period:,.1f} * {result.mean_lead_time:.1f} = {result.lead_time_demand_mean:,.1f} units\n\n"
+                    f"Formula Applied: {result.formula_used}\n\n"
+                    f"1. Expected Lead-Time Demand (in {result.time_unit}):\n"
+                    f"   mu_LTD = d * L = {result.mean_demand_per_period:,.2f} * {result.mean_lead_time:,.4g} = {result.lead_time_demand_mean:,.2f} units\n\n"
                     f"2. Lead-Time Demand Uncertainty ({result.uncertainty_type}):\n"
+                    f"   Demand Variance Term (L * sigma_d^2)    = {result.intermediate_calculations.get('demand_variance_component', 0.0):,.4f}\n"
+                    f"   Lead-Time Variance Term (d^2 * sigma_L^2) = {result.intermediate_calculations.get('lead_time_variance_component', 0.0):,.4f}\n"
                     f"   sigma_LTD = {result.lead_time_demand_std:,.4f} units\n\n"
                     f"3. Safety Stock (SS):\n"
-                    f"   Z for {result.service_level*100:.1f}% Service Level = {result.z_score:.4f}\n"
+                    f"   Z for {result.service_level*100:.2f}% Cycle Service Level = {result.z_score:.4f}\n"
                     f"   SS = Z * sigma_LTD = {result.z_score:.4f} * {result.lead_time_demand_std:,.4f} = {result.safety_stock:,.2f} units\n\n"
                     f"4. Reorder Point (ROP):\n"
-                    f"   ROP = mu_LTD + SS = {result.lead_time_demand_mean:,.1f} + {result.safety_stock:,.2f} = {result.reorder_point:,.2f} units",
+                    f"   ROP = mu_LTD + SS = {result.lead_time_demand_mean:,.2f} + {result.safety_stock:,.2f} = {result.reorder_point:,.2f} units",
                     language="text"
                 )
             with tab2:
@@ -1078,6 +1632,11 @@ elif model == "Safety Stock and Reorder Point":
                 ]
                 st.table(pd.DataFrame(check_data))
             with tab3:
+                for a in result.assumptions:
+                    st.markdown(f"- {a}")
+
+            # Clearly surface key assumptions directly below so none are overlooked
+            with st.expander("📋 Summary of All Model & Unit-Conversion Assumptions", expanded=True):
                 for a in result.assumptions:
                     st.markdown(f"- {a}")
 
@@ -1375,7 +1934,421 @@ elif model == "Newsvendor Model":
 
 
 # =====================================================================
-# Model 6: 🤖 AI Natural Language Decision Agent
+# Model 6: Multicriteria Inventory Classification (ABC)
+# =====================================================================
+
+elif model == "Multicriteria Inventory Classification":
+    st.header("🏷️ Multicriteria Inventory Classification (Weighted Min-Max ABC)")
+    st.write(
+        "Classify SKUs into **A, B, and C** control tiers across multiple operational and financial criteria "
+        "(**Annual Dollar Usage**, **Lead Time**, **Item Criticality**, **Demand Variability**, and optional volume/cost metrics) "
+        "using **Min-Max Normalization** and **Weighted Additive Scoring**."
+    )
+
+    # 1. Data Upload & Downloadable Sample CSV Template
+    st.subheader("1. Inventory Data Input & Sample CSV Template")
+    sample_records = get_sample_multicriteria_data()
+    sample_df = pd.DataFrame(sample_records)
+    sample_csv_bytes = sample_df.to_csv(index=False).encode("utf-8")
+
+    up_col1, up_col2 = st.columns([1.4, 1.0])
+    with up_col1:
+        mcic_uploaded_file = st.file_uploader(
+            "Upload Multicriteria Inventory CSV File",
+            type=["csv"],
+            key="mcic_model_csv_uploader",
+            help="Required columns: SKU, Annual Demand, Unit Cost, Lead Time, Item Criticality, Demand Variability"
+        )
+    with up_col2:
+        st.markdown("**Need a template?** Download the pre-formatted sample CSV:")
+        st.download_button(
+            label="📥 Download Sample CSV Template",
+            data=sample_csv_bytes,
+            file_name="sample_multicriteria_inventory.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+
+    if mcic_uploaded_file is not None:
+        try:
+            df_mcic_input = pd.read_csv(mcic_uploaded_file)
+            df_mcic_input.columns = df_mcic_input.columns.str.strip()
+            mcic_schema_chk = detect_csv_schema(df_mcic_input)
+            if not mcic_schema_chk["has_multicriteria_abc_schema"]:
+                st.error(
+                    "⚠️ Uploaded CSV is missing one or more required Multicriteria ABC columns: "
+                    "`SKU`, `Annual Demand`, `Unit Cost`, `Lead Time`, `Item Criticality`, `Demand Variability`. "
+                    f"Detected columns: {', '.join(df_mcic_input.columns)}"
+                )
+                df_mcic_input = st.session_state.get("mcic_uploaded_df", sample_df).copy()
+            else:
+                st.session_state["mcic_uploaded_df"] = df_mcic_input.copy()
+                st.session_state["mcic_uploaded_filename"] = getattr(mcic_uploaded_file, "name", "uploaded_inventory.csv")
+                st.success(
+                    f"✅ Loaded uploaded CSV **`{st.session_state['mcic_uploaded_filename']}`** "
+                    f"with **{len(df_mcic_input)}** SKUs (preserved in session state across models)."
+                )
+        except Exception as e:
+            st.error(f"Could not read uploaded CSV: {str(e)}")
+            df_mcic_input = st.session_state.get("mcic_uploaded_df", sample_df).copy()
+    elif "mcic_uploaded_df" in st.session_state and st.session_state["mcic_uploaded_df"] is not None:
+        df_mcic_input = st.session_state["mcic_uploaded_df"].copy()
+        active_fname = st.session_state.get("mcic_uploaded_filename", "uploaded_inventory.csv")
+        info_c1, info_c2 = st.columns([3.0, 1.0])
+        with info_c1:
+            st.success(
+                f"📂 Using preserved uploaded dataset **`{active_fname}`** (**{len(df_mcic_input)}** SKUs). "
+                "Shared automatically with the AI Natural Language Decision Agent."
+            )
+        with info_c2:
+            if st.button("Reset to Sample Data", width="stretch"):
+                st.session_state.pop("mcic_uploaded_df", None)
+                st.session_state.pop("mcic_uploaded_filename", None)
+                st.rerun()
+    else:
+        st.info("No CSV uploaded yet — displaying the built-in **12-SKU sample dataset** below (editable directly or upload your own CSV above or in the sidebar).")
+        df_mcic_input = sample_df.copy()
+
+    st.markdown("**Preview / Edit Input SKU Table** (supports adding, editing, or removing rows):")
+    edited_mcic_df = st.data_editor(df_mcic_input, num_rows="dynamic", width="stretch", key="mcic_data_editor")
+
+    st.divider()
+
+    # 2. Criteria Selection, Weights (Must Total 100%), and Benefit/Cost Direction
+    st.subheader("2. Criteria Selection, Weights (Total = 100%) & Optimization Direction")
+    all_criteria_keys = list(MCIC_CRITERIA_METADATA.keys())
+    label_to_key = {MCIC_CRITERIA_METADATA[k]["label"]: k for k in all_criteria_keys}
+    key_to_label = {k: MCIC_CRITERIA_METADATA[k]["label"] for k in all_criteria_keys}
+
+    default_labels = [
+        key_to_label["annual_dollar_usage"],
+        key_to_label["lead_time"],
+        key_to_label["item_criticality"],
+        key_to_label["demand_variability"],
+    ]
+    selected_labels = st.multiselect(
+        "Select Classification Criteria",
+        options=[key_to_label[k] for k in all_criteria_keys],
+        default=default_labels,
+        help="Annual Dollar Usage (= Annual Demand × Unit Cost) is computed automatically from your SKU inputs."
+    )
+    selected_keys = [label_to_key[lbl] for lbl in selected_labels]
+
+    default_weight_map = {
+        "annual_dollar_usage": 40.0,
+        "lead_time": 20.0,
+        "item_criticality": 25.0,
+        "demand_variability": 15.0,
+        "annual_demand": 0.0,
+        "unit_cost": 0.0,
+    }
+
+    weights_input: dict = {}
+    directions_input: dict = {}
+
+    if not selected_keys:
+        st.warning("Please select at least one classification criterion.")
+    else:
+        w_cols = st.columns(min(len(selected_keys), 3))
+        for idx, c_key in enumerate(selected_keys):
+            with w_cols[idx % len(w_cols)]:
+                st.markdown(f"**{key_to_label[c_key]}**")
+                st.caption(MCIC_CRITERIA_METADATA[c_key]["description"])
+                w_val = st.number_input(
+                    f"Weight (%) — {key_to_label[c_key]}",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=default_weight_map.get(c_key, 0.0),
+                    step=5.0,
+                    key=f"mcic_weight_{c_key}"
+                )
+                dir_choice = st.selectbox(
+                    f"Direction — {key_to_label[c_key]}",
+                    ["Benefit (Higher = Higher Score)", "Cost (Lower = Higher Score)"],
+                    index=0 if MCIC_CRITERIA_METADATA[c_key]["default_direction"] == "benefit" else 1,
+                    key=f"mcic_dir_{c_key}"
+                )
+                weights_input[c_key] = w_val
+                directions_input[c_key] = "benefit" if dir_choice.startswith("Benefit") else "cost"
+
+        total_weight_pct = sum(weights_input.values())
+        if abs(total_weight_pct - 100.0) <= 0.01:
+            st.success(f"✅ **Weight Validation Passed:** Selected criteria weights sum to **{total_weight_pct:.2f}%** (100.00% required).")
+        else:
+            diff = 100.0 - total_weight_pct
+            action_hint = f"add {diff:.2f}%" if diff > 0 else f"reduce by {abs(diff):.2f}%"
+            st.error(f"⚠️ **Weight Validation Error:** Weights currently sum to **{total_weight_pct:.2f}%**. Please {action_hint} so weights total exactly **100.00%**.")
+
+    st.divider()
+
+    # 3. Adjustable ABC Classification Thresholds
+    st.subheader("3. Adjustable ABC Classification Thresholds")
+    thr_col1, thr_col2, thr_col3 = st.columns([1.2, 1.0, 1.0])
+    with thr_col1:
+        threshold_mode_label = st.selectbox(
+            "ABC Classification Threshold Method",
+            [
+                "Weighted Score Cutoffs (Direct Score)",
+                "Cumulative Weighted Score %",
+                "Top-SKU Rank Percentiles",
+            ],
+            index=0,
+            help="Choose how ranked weighted inventory scores are segmented into Class A, Class B, and Class C."
+        )
+    if threshold_mode_label == "Weighted Score Cutoffs (Direct Score)":
+        threshold_method_key = "score"
+        with thr_col2:
+            thr_a = st.slider("Class A Minimum Score (Score ≥ A)", min_value=0.10, max_value=0.95, value=0.70, step=0.05)
+        with thr_col3:
+            thr_b = st.slider("Class B Minimum Score (B ≤ Score < A)", min_value=0.05, max_value=0.90, value=0.40, step=0.05)
+        st.caption(f"Rule: **Class A** if Weighted Score ≥ `{thr_a:.2f}` | **Class B** if `{thr_b:.2f}` ≤ Score < `{thr_a:.2f}` | **Class C** if Score < `{thr_b:.2f}`.")
+    elif threshold_mode_label == "Cumulative Weighted Score %":
+        threshold_method_key = "cumulative_score_pct"
+        with thr_col2:
+            thr_a = st.slider("Class A Cutoff (Cumulative Score % ≤ A)", min_value=10.0, max_value=90.0, value=70.0, step=5.0)
+        with thr_col3:
+            thr_b = st.slider("Class B Cutoff (Cumulative Score % ≤ B)", min_value=20.0, max_value=99.0, value=90.0, step=5.0)
+        st.caption(f"Rule: **Class A** ≤ `{thr_a:.0f}%` cumulative score | **Class B** `{thr_a:.0f}%–{thr_b:.0f}%` | **Class C** > `{thr_b:.0f}%`.")
+    else:
+        threshold_method_key = "top_sku_pct"
+        with thr_col2:
+            thr_a = st.slider("Class A Top SKU Percentile (%)", min_value=5.0, max_value=80.0, value=20.0, step=5.0)
+        with thr_col3:
+            thr_b = st.slider("Class B Cumulative SKU Percentile (%)", min_value=15.0, max_value=95.0, value=50.0, step=5.0)
+        st.caption(f"Rule: Top `{thr_a:.0f}%` ranked SKUs → **Class A** | Next `{max(0.0, thr_b - thr_a):.0f}%` (up to `{thr_b:.0f}%`) → **Class B** | Remaining → **Class C**.")
+
+    if st.button("Run Multicriteria ABC Classification", type="primary", width="stretch"):
+        try:
+            if not selected_keys:
+                st.error("Please select at least one criterion.")
+            elif abs(sum(weights_input.values()) - 100.0) > 0.01:
+                st.error(f"Criteria weights must sum to 100% before calculation (currently {sum(weights_input.values()):.2f}%).")
+            else:
+                # Convert edited dataframe to list of dicts (drop completely empty rows)
+                clean_input_df = edited_mcic_df.dropna(how="all").copy()
+                # Preserve active dataset in session state so switching to AI Decision Agent uses latest data
+                if "mcic_uploaded_df" in st.session_state or mcic_uploaded_file is not None:
+                    st.session_state["mcic_uploaded_df"] = clean_input_df.copy()
+                records = clean_input_df.to_dict(orient="records")
+
+                mcic_res: MulticriteriaABCResult = calculate_multicriteria_abc(
+                    items=records,
+                    weights=weights_input,
+                    criteria_directions=directions_input,
+                    threshold_method=threshold_method_key,
+                    class_a_threshold=thr_a,
+                    class_b_threshold=thr_b,
+                )
+
+                # Executive Recommendation Banner
+                cnt_a = mcic_res.class_summary["A"]["count"]
+                cnt_b = mcic_res.class_summary["B"]["count"]
+                cnt_c = mcic_res.class_summary["C"]["count"]
+                pct_adu_a = mcic_res.class_summary["A"]["pct_dollar_usage"]
+                top_itm = mcic_res.items[0]
+
+                st.markdown(
+                    f'<div class="rec-box">'
+                    f'<h4>🎯 Executive Recommendation</h4>'
+                    f'Classified <b>{mcic_res.total_items} SKUs</b> into <b>Class A ({cnt_a} SKUs, {pct_adu_a:.1f}% of Annual Dollar Usage)</b>, '
+                    f'<b>Class B ({cnt_b} SKUs, {mcic_res.class_summary["B"]["pct_dollar_usage"]:.1f}% ADU)</b>, and '
+                    f'<b>Class C ({cnt_c} SKUs, {mcic_res.class_summary["C"]["pct_dollar_usage"]:.1f}% ADU)</b>. '
+                    f'Highest-priority item is <b>{top_itm.sku}</b> (Weighted Score = <b>{top_itm.weighted_score:.4f}</b>, Annual Dollar Usage = <b>${top_itm.annual_dollar_usage:,.2f}</b>). '
+                    f'Prioritize continuous review (s, Q), weekly cycle counting, and high service buffers (95%–99%) for Class A items.'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+
+                # Executive KPI Metrics (spacious 2-row layout prevents currency truncation)
+                mk_top1, mk_top2 = st.columns([1.0, 2.2])
+                mk_top1.metric("Total SKUs", f"{mcic_res.total_items:,}")
+                mk_top2.metric("Total Annual Dollar Usage", f"${mcic_res.total_annual_dollar_usage:,.2f}")
+
+                mk3, mk4, mk5 = st.columns(3)
+                mk3.metric("Class A Items", f"{cnt_a} ({mcic_res.class_summary['A']['pct_items']:.1f}%)", f"{pct_adu_a:.1f}% ADU")
+                mk4.metric("Class B Items", f"{cnt_b} ({mcic_res.class_summary['B']['pct_items']:.1f}%)", f"{mcic_res.class_summary['B']['pct_dollar_usage']:.1f}% ADU")
+                mk5.metric("Class C Items", f"{cnt_c} ({mcic_res.class_summary['C']['pct_items']:.1f}%)", f"{mcic_res.class_summary['C']['pct_dollar_usage']:.1f}% ADU")
+
+                # ABC Portfolio Summary Table
+                st.subheader("📊 ABC Classification Portfolio Summary")
+                abc_summary_rows = []
+                for cls_lbl in ("A", "B", "C"):
+                    s_info = mcic_res.class_summary[cls_lbl]
+                    abc_summary_rows.append({
+                        "ABC Class": cls_lbl,
+                        "SKU Count": s_info["count"],
+                        "% of SKUs": f"{s_info['pct_items']:.2f}%",
+                        "Total Annual Dollar Usage ($)": f"${s_info['total_dollar_usage']:,.2f}",
+                        "% of Annual Dollar Usage": f"{s_info['pct_dollar_usage']:.2f}%",
+                        "Avg Weighted Score": f"{s_info['avg_score']:.4f}",
+                    })
+                abc_summary_rows.append({
+                    "ABC Class": "Total",
+                    "SKU Count": mcic_res.total_items,
+                    "% of SKUs": "100.00%",
+                    "Total Annual Dollar Usage ($)": f"${mcic_res.total_annual_dollar_usage:,.2f}",
+                    "% of Annual Dollar Usage": "100.00%",
+                    "Avg Weighted Score": f"{sum(x.weighted_score for x in mcic_res.items) / mcic_res.total_items:.4f}",
+                })
+                st.dataframe(pd.DataFrame(abc_summary_rows), width="stretch")
+
+                # Visual Charts
+                st.subheader("📈 Visual Portfolio Analytics")
+                ch_col1, ch_col2 = st.columns([1.3, 1.0])
+                with ch_col1:
+                    st.markdown("**Weighted Inventory Score by SKU (Ranked)**")
+                    score_chart = build_weighted_score_chart(mcic_res)
+                    st.altair_chart(score_chart, width="stretch")
+                with ch_col2:
+                    st.markdown("**Annual Dollar Usage ($) by ABC Class**")
+                    df_adu_chart = pd.DataFrame({
+                        "ABC Class": ["Class A", "Class B", "Class C"],
+                        "Annual Dollar Usage ($)": [
+                            mcic_res.class_summary["A"]["total_dollar_usage"],
+                            mcic_res.class_summary["B"]["total_dollar_usage"],
+                            mcic_res.class_summary["C"]["total_dollar_usage"],
+                        ],
+                    }).set_index("ABC Class")
+                    st.bar_chart(df_adu_chart["Annual Dollar Usage ($)"])
+
+                # Build structured DataFrames for tabs & CSV export
+                final_rows = []
+                orig_rows = []
+                norm_rows = []
+                inter_rows = []
+                export_rows = []
+
+                for itm in mcic_res.items:
+                    final_rows.append({
+                        "Rank": itm.rank,
+                        "SKU": itm.sku,
+                        "Annual Dollar Usage ($)": f"${itm.annual_dollar_usage:,.2f}",
+                        "Weighted Score": round(itm.weighted_score, 4),
+                        "Cumulative Score %": f"{itm.cumulative_score_pct:.2f}%",
+                        "Cumulative ADU %": f"{itm.cumulative_dollar_usage_pct:.2f}%",
+                        "ABC Class": itm.abc_class,
+                    })
+                    orig_rows.append({
+                        "Rank": itm.rank,
+                        "SKU": itm.sku,
+                        "Annual Demand": itm.annual_demand,
+                        "Unit Cost ($)": f"${itm.unit_cost:,.2f}",
+                        "Annual Dollar Usage ($)": f"${itm.annual_dollar_usage:,.2f}",
+                        "Lead Time": itm.lead_time,
+                        "Item Criticality": itm.item_criticality,
+                        "Demand Variability": itm.demand_variability,
+                    })
+                    n_row = {"Rank": itm.rank, "SKU": itm.sku}
+                    i_row = {"Rank": itm.rank, "SKU": itm.sku}
+                    e_row = {
+                        "Rank": itm.rank,
+                        "SKU": itm.sku,
+                        "Annual Demand": itm.annual_demand,
+                        "Unit Cost": itm.unit_cost,
+                        "Annual Dollar Usage": round(itm.annual_dollar_usage, 2),
+                        "Lead Time": itm.lead_time,
+                        "Item Criticality": itm.item_criticality,
+                        "Demand Variability": itm.demand_variability,
+                    }
+                    for c_key in mcic_res.selected_criteria:
+                        lbl = key_to_label[c_key]
+                        n_row[f"Norm: {lbl}"] = round(itm.normalized_values[c_key], 4)
+                        i_row[f"Weighted: {lbl} ({mcic_res.weights_pct[c_key]:.1f}%)"] = round(itm.weighted_contributions[c_key], 4)
+                        e_row[f"Norm_{c_key}"] = round(itm.normalized_values[c_key], 6)
+                        e_row[f"Weighted_{c_key}"] = round(itm.weighted_contributions[c_key], 6)
+                    i_row["Total Weighted Score"] = round(itm.weighted_score, 4)
+                    i_row["ABC Class"] = itm.abc_class
+                    e_row["Weighted Score"] = round(itm.weighted_score, 6)
+                    e_row["Cumulative Score %"] = round(itm.cumulative_score_pct, 2)
+                    e_row["Cumulative ADU %"] = round(itm.cumulative_dollar_usage_pct, 2)
+                    e_row["ABC Class"] = itm.abc_class
+
+                    norm_rows.append(n_row)
+                    inter_rows.append(i_row)
+                    export_rows.append(e_row)
+
+                # Multi-Tab Detailed Transparency View
+                t_final, t_orig, t_norm, t_inter, t_form, t_audit, t_assump = st.tabs([
+                    "🏆 Final Classifications",
+                    "📥 Original Inputs",
+                    "⚖️ Normalized Values",
+                    "🧮 Intermediate Calculations",
+                    "📐 Formulas & Policy",
+                    "✅ Verification Audit",
+                    "📋 Assumptions",
+                ])
+
+                with t_final:
+                    st.markdown("##### Ranked SKUs & Final ABC Classifications")
+                    st.dataframe(pd.DataFrame(final_rows), width="stretch")
+
+                    export_csv = pd.DataFrame(export_rows).to_csv(index=False).encode("utf-8")
+                    st.download_button(
+                        label="📥 Download Full Classification Results (CSV)",
+                        data=export_csv,
+                        file_name="multicriteria_abc_classification_results.csv",
+                        mime="text/csv",
+                        width="stretch",
+                    )
+
+                with t_orig:
+                    st.markdown("##### Original SKU Inputs & Calculated Annual Dollar Usage")
+                    st.dataframe(pd.DataFrame(orig_rows), width="stretch")
+
+                with t_norm:
+                    st.markdown("##### Criterion Min-Max Scaling Statistics & Zero-Range Audit")
+                    stat_rows = [
+                        {
+                            "Criterion": st_info["label"],
+                            "Weight (%)": f"{st_info['weight_pct']:.2f}%",
+                            "Direction": st_info["direction"].title(),
+                            "Min": round(st_info["min"], 4),
+                            "Max": round(st_info["max"], 4),
+                            "Range (Max - Min)": round(st_info["range"], 4),
+                            "Zero-Range Handled?": "Yes (set to 0.0)" if st_info["zero_range"] else "No",
+                        }
+                        for st_info in mcic_res.normalization_stats.values()
+                    ]
+                    st.table(pd.DataFrame(stat_rows))
+                    st.markdown("##### Normalized Criteria Matrix (`[0, 1]`)")
+                    st.dataframe(pd.DataFrame(norm_rows), width="stretch")
+
+                with t_inter:
+                    st.markdown("##### Weighted Criterion Contributions (`w_j × x'_ij`) & Total Score")
+                    st.dataframe(pd.DataFrame(inter_rows), width="stretch")
+
+                with t_form:
+                    st.markdown("##### Mathematical Formulation")
+                    st.latex(r"\text{Annual Dollar Usage}_i = \text{Annual Demand}_i \times \text{Unit Cost}_i")
+                    st.latex(r"\text{Benefit Normalization: } x'_{ij} = \frac{x_{ij} - \min_k(x_{kj})}{\max_k(x_{kj}) - \min_k(x_{kj})}")
+                    st.latex(r"\text{Cost Normalization: } x'_{ij} = \frac{\max_k(x_{kj}) - x_{ij}}{\max_k(x_{kj}) - \min_k(x_{kj})}")
+                    st.latex(r"\text{Zero-Range Rule: if } \max_k(x_{kj}) = \min_k(x_{kj}), \text{ then } x'_{ij} = 0.0")
+                    st.latex(r"\text{Weighted Inventory Score: } S_i = \sum_{j=1}^{m} w_j \cdot x'_{ij}, \quad \sum_{j=1}^{m} w_j = 1.0")
+                    st.markdown("""
+                    ##### Executive Inventory Policy Recommendations by ABC Class
+                    *Note: Suggested cycle service levels below are **Management Recommendations** (policy guidelines), not mathematically optimized service levels.*
+                    - **Class A (High Priority):** Continuous review `(s, Q)` control, weekly cycle counting (≥ 99.5% inventory accuracy), suggested 95%–99% cycle service level *(Management Recommendation)*, prime warehouse slotting, and proactive supplier lead-time SLAs.
+                    - **Class B (Moderate Priority):** Periodic or automated reorder-point replenishment, monthly/quarterly cycle counts, and suggested 90%–95% service level *(Management Recommendation)*.
+                    - **Class C (Low Priority):** Simplified two-bin or min-max bulk ordering, semi-annual audits, and suggested 85%–90% service level *(Management Recommendation)* to minimize administrative overhead.
+                    """)
+
+                with t_audit:
+                    check_data = [
+                        {"Check": c.name, "Status": "PASS" if c.passed else "FAIL", "Severity": c.severity, "Details": c.message}
+                        for c in mcic_res.checks
+                    ]
+                    st.table(pd.DataFrame(check_data))
+
+                with t_assump:
+                    for a in mcic_res.assumptions:
+                        st.markdown(f"- {a}")
+
+        except Exception as e:
+            st.error(f"Multicriteria Classification Error: {str(e)}")
+
+
+# =====================================================================
+# Model 7: 🤖 AI Natural Language Decision Agent
 # =====================================================================
 
 elif model == "🤖 AI Natural Language Decision Agent":
@@ -1385,9 +2358,20 @@ elif model == "🤖 AI Natural Language Decision Agent":
         "**Question → Identify Model → Extract Inputs → Select Python Tool → Calculate → Verify → Explain**."
     )
 
+    # Check if an uploaded Multicriteria ABC dataset is preserved in session state
+    active_mcic_df = st.session_state.get("mcic_uploaded_df")
+    active_mcic_records = None
+    if active_mcic_df is not None and len(active_mcic_df) > 0:
+        active_mcic_records = active_mcic_df.dropna(how="all").to_dict(orient="records")
+        active_mcic_name = st.session_state.get("mcic_uploaded_filename", "uploaded_inventory.csv")
+        st.info(
+            f"📂 **Uploaded Inventory Dataset Connected:** `{active_mcic_name}` (**{len(active_mcic_records)} SKUs**). "
+            "Ask the agent to classify, rank, or recommend inventory policies for your uploaded dataset!"
+        )
+
     # Preset Sample Queries
     st.markdown("##### 💡 Or select a pre-loaded industry query:")
-    preset_cols = st.columns(5)
+    preset_cols = st.columns(6)
     sample_q = ""
 
     if preset_cols[0].button("EOQ Inquiry", width="stretch"):
@@ -1415,6 +2399,20 @@ elif model == "🤖 AI Natural Language Decision Agent":
             "A fashion retailer sells ski jackets for selling price $150, purchase cost $60, and salvage value $20. "
             "Forecast demand is normal with mean 500 jackets and demand standard deviation of 100."
         )
+    if preset_cols[5].button("Multicriteria ABC", width="stretch"):
+        if active_mcic_records:
+            st.session_state["query_input"] = (
+                "Analyze and classify my uploaded inventory dataset using multicriteria ABC classification. "
+                "Provide rankings, weighted scores, annual dollar usage, ABC classifications, and inventory management recommendations."
+            )
+        else:
+            st.session_state["query_input"] = (
+                "Perform multicriteria ABC classification on: "
+                "SKU-101 annual demand 5000, unit cost $45, lead time 21, item criticality 9, demand variability 0.42; "
+                "SKU-102 annual demand 1800, unit cost $22, lead time 10, item criticality 6, demand variability 0.25; "
+                "SKU-103 annual demand 400, unit cost $3, lead time 3, item criticality 1, demand variability 0.08. "
+                "Weights: annual dollar usage 40%, lead time 20%, item criticality 25%, demand variability 15%."
+            )
 
     user_query = st.text_area(
         "Customer / Manager Question:",
@@ -1427,15 +2425,22 @@ elif model == "🤖 AI Natural Language Decision Agent":
             st.warning("Please enter a question.")
         else:
             with st.spinner("Processing natural language through 7-stage supply chain pipeline..."):
-                agent = InventoryDecisionAgent()
-                response: AgentResponse = agent.process_question(user_query)
+                response: AgentResponse = submit_agent_question(user_query, uploaded_df=active_mcic_df)
 
                 # Pipeline Stage Trace
                 st.subheader("1. Pipeline Trace & Model Identification")
-                trace_col1, trace_col2 = st.columns([1.5, 1.0])
+                trace_col1, trace_col2 = st.columns([1.6, 1.0])
                 with trace_col1:
                     st.success(f"**Identified Model:** {response.model_identification.selected_model.value}")
-                    st.caption(f"Confidence: {response.model_identification.confidence*100:.0f}% | {response.model_identification.reasoning}")
+                    st.caption(
+                        f"**Model Identification Confidence (Routing Heuristic):** {response.model_identification.confidence*100:.0f}% — "
+                        f"{response.model_identification.reasoning}"
+                    )
+                    st.info(
+                        "ℹ️ **Note on Confidence:** Model identification confidence measures how strongly the query phrasing "
+                        "matched this inventory model for routing purposes — it is **not** a measure of mathematical accuracy. "
+                        "All numerical computations are executed deterministically in Python and verified in the audit section below."
+                    )
                 with trace_col2:
                     st.info(f"**Selected Tool:** `{response.tool_execution.tool_name}`")
 
@@ -1443,21 +2448,18 @@ elif model == "🤖 AI Natural Language Decision Agent":
                     for step in response.execution_pipeline_trace:
                         st.text(step)
 
-                # Extracted Inputs
+                # Extracted Inputs (raw JSON placed cleanly inside a collapsed expander)
                 st.subheader("2. Extracted Numerical Inputs")
-                ext_col1, ext_col2 = st.columns(2)
-                with ext_col1:
-                    st.write("**Extracted Parameters:**")
+                if response.input_extraction.missing_required_params:
+                    st.error(f"**Missing Parameters:** {response.input_extraction.missing_required_params}")
+                else:
+                    st.success("All required parameters successfully extracted!")
+                if response.input_extraction.assumptions_applied:
+                    st.markdown("**Applied Assumptions:**")
+                    for a in response.input_extraction.assumptions_applied:
+                        st.caption(f"• {a}")
+                with st.expander("🔍 View Raw Extracted Numerical Inputs (JSON)", expanded=False):
                     st.json(response.input_extraction.extracted_params)
-                with ext_col2:
-                    if response.input_extraction.missing_required_params:
-                        st.error(f"**Missing Parameters:** {response.input_extraction.missing_required_params}")
-                    else:
-                        st.success("All required parameters successfully extracted!")
-                    if response.input_extraction.assumptions_applied:
-                        st.write("**Applied Assumptions:**")
-                        for a in response.input_extraction.assumptions_applied:
-                            st.caption(f"• {a}")
 
                 # Executive Recommendation
                 st.subheader("3. Executive Recommendation")
@@ -1468,24 +2470,222 @@ elif model == "🤖 AI Natural Language Decision Agent":
                     unsafe_allow_html=True
                 )
 
-                # KPIs
+                # Redesigned KPI Cards (zero truncation for all dollar amounts, percentages, and weighted scores)
                 st.subheader("4. Key Performance Indicators")
-                kpi_cols = st.columns(len(response.explanation.numeric_breakdown) if len(response.explanation.numeric_breakdown) <= 4 else 4)
-                for idx, (k, v) in enumerate(response.explanation.numeric_breakdown.items()):
-                    col_idx = idx % len(kpi_cols)
-                    kpi_cols[col_idx].metric(k, str(v))
+                if response.tool_execution.is_success and isinstance(response.tool_execution.raw_result, MulticriteriaABCResult):
+                    mc_kpi = response.tool_execution.raw_result
+                    top_sku_obj = mc_kpi.items[0]
+                    kpi_cards_row1 = [
+                        (
+                            "Total SKUs Classified",
+                            f"{mc_kpi.total_items:,} SKUs",
+                            f"100.0% of active dataset evaluated",
+                        ),
+                        (
+                            "Total Annual Dollar Usage",
+                            f"${mc_kpi.total_annual_dollar_usage:,.2f}",
+                            f"Sum of Annual Demand × Unit Cost",
+                        ),
+                        (
+                            "Highest-Priority SKU (Rank #1)",
+                            f"{top_sku_obj.sku} — Class {top_sku_obj.abc_class}",
+                            f"Weighted Score: {top_sku_obj.weighted_score:.6f} | ADU: ${top_sku_obj.annual_dollar_usage:,.2f}",
+                        ),
+                    ]
+                    kpi_cards_row2 = [
+                        (
+                            "Class A Items",
+                            f"{mc_kpi.class_summary['A']['count']} SKUs ({mc_kpi.class_summary['A']['pct_items']:.1f}%)",
+                            f"${mc_kpi.class_summary['A']['total_dollar_usage']:,.2f} ({mc_kpi.class_summary['A']['pct_dollar_usage']:.1f}% of ADU)",
+                        ),
+                        (
+                            "Class B Items",
+                            f"{mc_kpi.class_summary['B']['count']} SKUs ({mc_kpi.class_summary['B']['pct_items']:.1f}%)",
+                            f"${mc_kpi.class_summary['B']['total_dollar_usage']:,.2f} ({mc_kpi.class_summary['B']['pct_dollar_usage']:.1f}% of ADU)",
+                        ),
+                        (
+                            "Class C Items",
+                            f"{mc_kpi.class_summary['C']['count']} SKUs ({mc_kpi.class_summary['C']['pct_items']:.1f}%)",
+                            f"${mc_kpi.class_summary['C']['total_dollar_usage']:,.2f} ({mc_kpi.class_summary['C']['pct_dollar_usage']:.1f}% of ADU)",
+                        ),
+                    ]
+                    for card_row in (kpi_cards_row1, kpi_cards_row2):
+                        r_cols = st.columns(3)
+                        for col_obj, (lbl, val, sub) in zip(r_cols, card_row):
+                            col_obj.markdown(
+                                f'<div class="metric-card">'
+                                f'<div class="kpi-label">{lbl}</div>'
+                                f'<div class="kpi-value">{val}</div>'
+                                f'<div class="kpi-sub">{sub}</div>'
+                                f'</div>',
+                                unsafe_allow_html=True,
+                            )
+                else:
+                    kpi_items = list(response.explanation.numeric_breakdown.items())
+                    cols_per_row = min(len(kpi_items), 3) if len(kpi_items) > 0 else 1
+                    for start_i in range(0, len(kpi_items), cols_per_row):
+                        row_slice = kpi_items[start_i:start_i + cols_per_row]
+                        row_cols = st.columns(len(row_slice))
+                        for col_obj, (k, v) in zip(row_cols, row_slice):
+                            col_obj.markdown(
+                                f'<div class="metric-card">'
+                                f'<div class="kpi-label">{k}</div>'
+                                f'<div class="kpi-value" style="font-size:1.25rem;">{v}</div>'
+                                f'</div>',
+                                unsafe_allow_html=True,
+                            )
 
-                # Mathematical Derivation
-                st.subheader("5. Mathematical Formulation & Derivation")
-                st.code(response.explanation.mathematical_derivation, language="text")
+                # Mathematical Formulas & Step-by-Step Numerical Calculation
+                st.subheader("5. Mathematical Formulas & Step-by-Step Calculation")
+                if response.tool_execution.is_success and isinstance(response.tool_execution.raw_result, MulticriteriaABCResult):
+                    mc_raw = response.tool_execution.raw_result
 
-                # Verification & Insights
-                tab_v, tab_i, tab_r = st.tabs(["✅ Verification Audit", "💡 Managerial Insights", "📄 Complete Decision Report"])
+                    st.markdown("##### Mathematical Model Formulas")
+                    st.latex(r"\text{Annual Dollar Usage: } \quad \text{ADU}_i = \text{Annual Demand}_i \times \text{Unit Cost}_i")
+                    st.latex(r"\text{Benefit Normalization (Higher = Higher Priority): } \quad x'_{ij} = \frac{x_{ij} - \min_k(x_{kj})}{\max_k(x_{kj}) - \min_k(x_{kj})}")
+                    st.latex(r"\text{Cost Normalization (Lower = Higher Priority): } \quad x'_{ij} = \frac{\max_k(x_{kj}) - x_{ij}}{\max_k(x_{kj}) - \min_k(x_{kj})}")
+                    st.latex(r"\text{Zero-Range Rule: } \quad \text{if } \max_k(x_{kj}) = \min_k(x_{kj}), \text{ then } x'_{ij} = 0")
+                    st.latex(r"\text{Weighted Inventory Score: } \quad S_i = \sum_{j=1}^{m} w_j \cdot x'_{ij}, \qquad \sum_{j=1}^{m} w_j = 1.0 \; (100\%)")
+
+                    # Step-by-step worked numerical calculation for the highest-priority SKU from actual dataset
+                    top_calc = build_top_sku_step_by_step_derivation(mc_raw)
+                    st.markdown(f"##### Worked Step-by-Step Calculation for Highest-Priority SKU: `{top_calc['sku']}` (Rank #{top_calc['rank']}, Class {top_calc['abc_class']})")
+                    st.markdown("**Step 1 — Annual Dollar Usage:**")
+                    st.latex(top_calc["adu_latex"])
+                    st.markdown("**Step 2 — Min-Max Normalization (Using Actual Dataset Min & Max):**")
+                    for norm_eq in top_calc["norm_latex_list"]:
+                        st.latex(norm_eq)
+                    st.dataframe(pd.DataFrame(top_calc["rows"]), width="stretch")
+                    st.markdown("**Step 3 — Weighted Score Summation:**")
+                    st.latex(top_calc["weighted_sum_latex"])
+                    st.markdown(f"**Step 4 — ABC Classification Assignment:** {top_calc['threshold_explanation']}")
+
+                    with st.expander("View Full Plain-Text Derivation Log", expanded=False):
+                        st.code(response.explanation.mathematical_derivation, language="text")
+
+                    # Interactive Ranked Classification Table
+                    st.subheader("6. Ranked Multicriteria ABC Classification Results")
+                    agent_mc_rows = [
+                        {
+                            "Rank": int(itm.rank),
+                            "SKU": itm.sku,
+                            "Annual Demand": int(itm.annual_demand) if float(itm.annual_demand).is_integer() else round(itm.annual_demand, 2),
+                            "Unit Cost ($)": f"${itm.unit_cost:,.2f}",
+                            "Annual Dollar Usage ($)": f"${itm.annual_dollar_usage:,.2f}",
+                            "% of Total ADU": f"{(itm.annual_dollar_usage / mc_raw.total_annual_dollar_usage * 100.0 if mc_raw.total_annual_dollar_usage > 0 else 0.0):.2f}%",
+                            "Lead Time": itm.lead_time,
+                            "Item Criticality": itm.item_criticality,
+                            "Demand Variability": round(itm.demand_variability, 4),
+                            "Weighted Score": f"{itm.weighted_score:.6f}",
+                            "Cumulative Score %": f"{itm.cumulative_score_pct:.2f}%",
+                            "ABC Class": itm.abc_class,
+                        }
+                        for itm in mc_raw.items
+                    ]
+                    df_agent_mc = pd.DataFrame(agent_mc_rows)
+                    st.dataframe(df_agent_mc, width="stretch")
+
+                    st.download_button(
+                        label="📥 Download Agent Classification Results (CSV)",
+                        data=df_agent_mc.to_csv(index=False).encode("utf-8"),
+                        file_name="agent_multicriteria_abc_results.csv",
+                        mime="text/csv",
+                        width="stretch",
+                    )
+
+                    # Visual Analytics: 3 Charts (ABC Distribution, ADU by Class, Weighted Scores by SKU)
+                    st.subheader("7. Visual Portfolio Analytics")
+                    abc_dist_df = pd.DataFrame({
+                        "ABC Class": ["A", "B", "C"],
+                        "SKU Count": [
+                            mc_raw.class_summary["A"]["count"],
+                            mc_raw.class_summary["B"]["count"],
+                            mc_raw.class_summary["C"]["count"],
+                        ],
+                        "Annual Dollar Usage ($)": [
+                            mc_raw.class_summary["A"]["total_dollar_usage"],
+                            mc_raw.class_summary["B"]["total_dollar_usage"],
+                            mc_raw.class_summary["C"]["total_dollar_usage"],
+                        ],
+                    })
+
+                    abc_palette = alt.Scale(domain=["A", "B", "C"], range=["#1D4ED8", "#0F766E", "#64748B"])
+                    vc1, vc2 = st.columns(2)
+                    with vc1:
+                        st.markdown("**ABC Classification Distribution (SKU Count)**")
+                        dist_chart = (
+                            alt.Chart(abc_dist_df)
+                            .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+                            .encode(
+                                x=alt.X(
+                                    "ABC Class:N",
+                                    sort=["A", "B", "C"],
+                                    title="ABC Class",
+                                    axis=alt.Axis(labelAngle=0, labelFontSize=12, titleFontSize=13),
+                                ),
+                                y=alt.Y(
+                                    "SKU Count:Q",
+                                    title="Number of SKUs",
+                                    axis=alt.Axis(labelFontSize=12, titleFontSize=13, tickMinStep=1),
+                                ),
+                                color=alt.Color("ABC Class:N", scale=abc_palette, legend=None),
+                                tooltip=["ABC Class", "SKU Count"],
+                            )
+                            .properties(height=300)
+                        )
+                        st.altair_chart(dist_chart, width="stretch")
+                    with vc2:
+                        st.markdown("**Annual Dollar Usage ($) by ABC Class**")
+                        adu_chart = (
+                            alt.Chart(abc_dist_df)
+                            .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+                            .encode(
+                                x=alt.X(
+                                    "ABC Class:N",
+                                    sort=["A", "B", "C"],
+                                    title="ABC Class",
+                                    axis=alt.Axis(labelAngle=0, labelFontSize=12, titleFontSize=13),
+                                ),
+                                y=alt.Y(
+                                    "Annual Dollar Usage ($):Q",
+                                    title="Annual Dollar Usage ($)",
+                                    axis=alt.Axis(labelFontSize=12, titleFontSize=13, format="$,.0f"),
+                                ),
+                                color=alt.Color("ABC Class:N", scale=abc_palette, legend=None),
+                                tooltip=["ABC Class", alt.Tooltip("Annual Dollar Usage ($):Q", format="$,.2f")],
+                            )
+                            .properties(height=300)
+                        )
+                        st.altair_chart(adu_chart, width="stretch")
+
+                    st.markdown("**Weighted Inventory Score by SKU (Ascending Numerical Rank Order & ABC Cutoffs)**")
+                    agent_score_chart = build_weighted_score_chart(mc_raw)
+                    st.altair_chart(agent_score_chart, width="stretch")
+                else:
+                    st.code(response.explanation.mathematical_derivation, language="text")
+
+                # Verification, Managerial Insights & Downloadable Complete Decision Report
+                tab_v, tab_i, tab_r = st.tabs([
+                    "✅ Verification Audit",
+                    "💡 Managerial Insights & SKU Risk Assessments",
+                    "📄 Complete Decision Report",
+                ])
                 with tab_v:
                     for v_line in response.explanation.verification_audit:
                         st.markdown(f"- {v_line}")
                 with tab_i:
+                    st.caption(
+                        "Note: Suggested cycle service-level ranges below are **Management Recommendations** (policy guidelines), "
+                        "not mathematically optimized service levels. Use the Safety Stock & Reorder Point module for formal optimization."
+                    )
                     for ins in response.explanation.managerial_insights:
                         st.markdown(f"- {ins}")
                 with tab_r:
+                    st.download_button(
+                        label="📥 Download Complete Decision Report (Markdown .md)",
+                        data=response.explanation.formatted_report.encode("utf-8"),
+                        file_name="supply_chain_decision_report.md",
+                        mime="text/markdown",
+                        width="stretch",
+                    )
                     st.markdown(response.explanation.formatted_report)
