@@ -22,6 +22,7 @@ from inventory_tools import (
     calculate_fixed_period_review,
     calculate_newsvendor,
     calculate_multicriteria_abc,
+    calculate_sales_hits_abcd,
     get_sample_multicriteria_data,
     MCIC_CRITERIA_METADATA,
     EOQResult,
@@ -30,6 +31,7 @@ from inventory_tools import (
     FixedPeriodReviewResult,
     NewsvendorResult,
     MulticriteriaABCResult,
+    SalesHitsABCDResult,
     VerificationCheck
 )
 
@@ -41,6 +43,7 @@ class InventoryModelType(str, Enum):
     FIXED_PERIOD_REVIEW = "Fixed-Period Review (Periodic Review Order-Up-To)"
     NEWSVENDOR = "Newsvendor Model (Single-Period Decision)"
     MULTICRITERIA_CLASSIFICATION = "Multicriteria Inventory Classification (ABC)"
+    SALES_HITS_ABCD = "Multicriteria Inventory Classification (Sales & Hits ABCD)"
 
 
 @dataclass
@@ -342,8 +345,11 @@ class InventoryDecisionAgent:
         # Keyword and heuristic profiles for model classification
         self.model_keywords = {
             InventoryModelType.QUANTITY_DISCOUNT: [
-                r"discount", r"price\s*tier", r"volume\s*discount", r"bulk", r"price\s*break",
-                r"quantity\s*break", r"break\s*point", r"tier", r"schedule", r"all-units", r"bracket"
+                r"discount", r"price\s*tiers?", r"pricing\s*tiers?", r"tiered\s*pric(?:ing|es?)",
+                r"volume\s*(?:discount|pric(?:ing|es?))", r"bulk\s*(?:discount|pric(?:ing|es?))?",
+                r"price\s*breaks?", r"quantity\s*breaks?", r"break\s*points?",
+                r"tiers?", r"price\s*schedule", r"pricing\s*schedule", r"schedule",
+                r"all[\s-]units", r"brackets?"
             ],
             InventoryModelType.FIXED_PERIOD_REVIEW: [
                 r"fixed[\s-]period", r"periodic\s*review", r"review\s*period", r"order-up-to",
@@ -376,6 +382,11 @@ class InventoryDecisionAgent:
                 r"annual\s*dollar\s*usage", r"item\s*criticality", r"demand\s*variability",
                 r"min[\s-]max", r"weighted\s*(?:inventory\s*)?score", r"prioritize\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory)",
                 r"\bsku[\s-]*[a-z0-9]+"
+            ],
+            InventoryModelType.SALES_HITS_ABCD: [
+                r"\babcd\b", r"sales\s*(?:and|&|/)\s*hits", r"hits\s*class", r"sales\s*class",
+                r"class\s*d\b", r"composite\s*score", r"composite\s*rank", r"205[\s-]*item",
+                r"top\s*5\s*(?:items|by\s*sales)", r"item\s*(?:number\s*)?#?\d{3,6}"
             ]
         }
 
@@ -383,12 +394,18 @@ class InventoryDecisionAgent:
     # Step 1: Identify Model
     # =================================================================
 
-    def identify_model(self, question: str, has_uploaded_items: bool = False) -> ModelIdentificationResult:
+    def identify_model(
+        self,
+        question: str,
+        has_uploaded_items: bool = False,
+        has_sales_hits_data: bool = False,
+    ) -> ModelIdentificationResult:
         """
-        Classifies the user question into one of the 6 inventory models.
+        Classifies the user question into one of the 7 inventory models.
         Uses multi-pattern semantic scoring and context disambiguation.
         """
-        q_lower = question.lower()
+        q_clean = self._clean_text(question)
+        q_lower = q_clean.lower()
         scores: Dict[InventoryModelType, float] = {m: 0.0 for m in InventoryModelType}
 
         for model, patterns in self.model_keywords.items():
@@ -397,18 +414,46 @@ class InventoryDecisionAgent:
                 if matches:
                     scores[model] += len(matches) * 2.0
 
-        # Disambiguation logic:
-        # If multicriteria ABC / criticality / annual dollar usage / SKU classification appears
-        if re.search(r"multicriteria|multi[\s-]criteria|abc\s*(?:classification|analysis|classes|tiers)|\babc\b|item\s*criticality|annual\s*dollar\s*usage|classify\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory|dataset|csv)|weighted\s*(?:inventory\s*)?score|rank\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory)", q_lower):
-            scores[InventoryModelType.MULTICRITERIA_CLASSIFICATION] += 10.0
+        # Structural multi-tier pricing detection (works even when the phrase "quantity discount" is absent)
+        detected_pricing_tiers = self._parse_pricing_tiers(q_clean)
+        has_tiered_pricing_structure = len(detected_pricing_tiers) >= 2
 
-        # If an uploaded Multicriteria ABC dataset is active and user asks to analyze/classify/recommend on it
-        if has_uploaded_items and re.search(r"uploaded|my\s*(?:csv|file|data|dataset|inventory|skus?|items?)|this\s*(?:csv|file|data|dataset|inventory)|which\s*skus?|class\s*a\b|inventory\s*management\s*recommendations?", q_lower):
-            if not re.search(r"\beoq\b|economic\s*order|quantity\s*discount|price\s*break|newsvendor|salvage|review\s*period|reorder\s*point|safety\s*stock", q_lower):
+        # Explicit non-classification model markers (prevent hijacking EOQ/ROP/Discount/Periodic/Newsvendor)
+        has_other_model_marker = bool(
+            has_tiered_pricing_structure
+            or re.search(
+                r"\beoq\b|economic\s*order|quantity\s*discount|price\s*break|tiered\s*pric|newsvendor|salvage|review\s*period|reorder\s*point|safety\s*stock",
+                q_lower,
+            )
+        )
+        has_mcic_6col_marker = bool(re.search(
+            r"annual\s*dollar\s*usage|item\s*criticality|demand\s*variability|min[\s-]max|\bsku[\s-]*[a-z0-9]+",
+            q_lower,
+        ))
+
+        # Disambiguation logic:
+        # 1. Sales & Hits ABCD classification (when explicitly referenced OR when Sales/Hits CSV is active in session)
+        if re.search(r"\babcd\b|sales\s*(?:and|&|/)\s*hits|hits\s*class|sales\s*class|class\s*d\b|205[\s-]*item|top\s*5\s*(?:items|by\s*sales)", q_lower) and not has_mcic_6col_marker and not has_tiered_pricing_structure:
+            scores[InventoryModelType.SALES_HITS_ABCD] += 14.0
+
+        if has_sales_hits_data and not has_other_model_marker and not has_mcic_6col_marker:
+            if re.search(r"uploaded|my\s*(?:csv|file|data|dataset|inventory|items?)|this\s*(?:csv|file|data|dataset|inventory)|classify|classification|multicriteria|multi[\s-]criteria|class\s*[abcd]\b|top\s*\d+|sales|hits|item\s*#?\d+|rank|summary|portfolio|recommendations?", q_lower):
+                scores[InventoryModelType.SALES_HITS_ABCD] += 16.0
+
+        # 2. 6-column Multicriteria ABC / criticality / annual dollar usage / SKU classification
+        if re.search(r"multicriteria|multi[\s-]criteria|abc\s*(?:classification|analysis|classes|tiers)|\babc\b|item\s*criticality|annual\s*dollar\s*usage|classify\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory|dataset|csv)|weighted\s*(?:inventory\s*)?score|rank\s*(?:the\s*|my\s*)?(?:uploaded\s*)?(?:skus?|items?|inventory)", q_lower) and not has_tiered_pricing_structure:
+            if not (has_sales_hits_data and not has_mcic_6col_marker):
                 scores[InventoryModelType.MULTICRITERIA_CLASSIFICATION] += 10.0
 
-        # If quantity discount phrases appear, prioritize Quantity Discount
-        if re.search(r"discount|price\s*tier|price\s*break|quantity\s*break|\btiers?\b|\bbreak\s*point\b|price\s*schedule|pricing\s*schedule|\bschedule\b|\bbrackets?\b", q_lower):
+        # If an uploaded 6-column Multicriteria ABC dataset is active and user asks to analyze/classify/recommend on it
+        if has_uploaded_items and not has_sales_hits_data and re.search(r"uploaded|my\s*(?:csv|file|data|dataset|inventory|skus?|items?)|this\s*(?:csv|file|data|dataset|inventory)|which\s*skus?|class\s*a\b|inventory\s*management\s*recommendations?", q_lower):
+            if not has_other_model_marker:
+                scores[InventoryModelType.MULTICRITERIA_CLASSIFICATION] += 10.0
+
+        # 3. Quantity Discount prioritization (explicit phrases OR detected multiple unit prices + quantity breakpoints)
+        if has_tiered_pricing_structure:
+            scores[InventoryModelType.QUANTITY_DISCOUNT] += 25.0
+        if re.search(r"discount|price\s*tiers?|pricing\s*tiers?|tiered\s*pric|price\s*breaks?|quantity\s*breaks?|\btiers?\b|\bbreak\s*points?\b|price\s*schedule|pricing\s*schedule|\bschedule\b|\bbrackets?\b", q_lower):
             scores[InventoryModelType.QUANTITY_DISCOUNT] += 7.0
 
         # If periodic review / review period appears, prioritize Fixed Period Review
@@ -437,10 +482,18 @@ class InventoryDecisionAgent:
             best_model = InventoryModelType.EOQ
             confidence = 0.50
 
-        reasoning = (
-            f"Question matched primary indicators for {best_model.value}. "
-            f"(Score: {highest_score:.1f}, Relative weight: {confidence*100:.0f}%)"
-        )
+        if best_model == InventoryModelType.QUANTITY_DISCOUNT and has_tiered_pricing_structure:
+            tier_prices_str = ", ".join(f"${t['unit_price']:,.2f}" for t in detected_pricing_tiers)
+            reasoning = (
+                f"Detected {len(detected_pricing_tiers)} pricing tiers / quantity breakpoints "
+                f"(unit prices: {tier_prices_str}); prioritized Quantity Discount Model over standard EOQ. "
+                f"(Score: {highest_score:.1f}, Relative weight: {confidence*100:.0f}%)"
+            )
+        else:
+            reasoning = (
+                f"Question matched primary indicators for {best_model.value}. "
+                f"(Score: {highest_score:.1f}, Relative weight: {confidence*100:.0f}%)"
+            )
 
         return ModelIdentificationResult(
             selected_model=best_model,
@@ -455,14 +508,241 @@ class InventoryDecisionAgent:
 
     @staticmethod
     def _clean_text(text: str) -> str:
-        """Standardizes text formatting, commas, currency markers, and common contractions."""
-        # Normalize commas inside numbers (e.g., 10,000 -> 10000)
-        t = re.sub(r"(\d+),(\d+)", r"\1\2", text)
+        """Standardizes text formatting, commas, Unicode dashes/operators, and currency markers."""
+        t = text
+        # Normalize Unicode dashes/minus to ASCII hyphen
+        t = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]", "-", t)
+        # Normalize Unicode inequality symbols
+        t = t.replace("\u2264", "<=").replace("\u2265", ">=")
+        # Normalize commas inside numbers (e.g., 10,000 -> 10000, 1,000,000 -> 1000000)
+        t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", t)
         # Normalize slashed terminology so regex can match cleanly
         t = re.sub(r"ordering\s*/\s*setup\s*cost", "ordering/setup cost", t, flags=re.I)
         # Normalize dollar spacing: "$ 50" -> "$50"
         t = re.sub(r"\$\s+(\d+)", r"$\1", t)
         return t
+
+    @classmethod
+    def _extract_qty_bound(cls, clause: str) -> Optional[Tuple[float, Optional[float], Tuple[int, int]]]:
+        """
+        Extracts a quantity tier interval (min_qty, max_qty, span) from a single clause.
+        Supports:
+          - Explicit ranges: 1-499, 500 to 999, 500 through 999
+          - Upper-bounded: < 500, <= 499, less than 500, fewer than 500, under 500, below 500, up to 499, at most 499
+          - Lower-bounded: 1000+, 1000 or more, 1000 units or more, 1000 and above, >= 1000, at least 1000, > 999, over 999, more than 999, above 999
+        """
+        # 1. Explicit range: e.g., 1-499, 500 to 999, 500-999 units
+        m_range = re.search(
+            r"(?<![\$\d.])(\d+)\s*(?:-|to|through|thru)\s*(\d+)(?!\s*%)",
+            clause,
+            re.I,
+        )
+        if m_range:
+            low = float(m_range.group(1))
+            high = float(m_range.group(2))
+            # Avoid matching currency ranges like "$11-$12" (handled by lookbehind) or invalid descending ranges
+            if low <= high and high >= 2:
+                return (max(1.0, low), high, m_range.span())
+
+        # 2. Strict upper bound: < 500, less than 500, fewer than 500, under 500, below 500
+        m_lt = re.search(
+            r"(?:less\s+than|fewer\s+than|under|below|<(?!=))\s*(\d+)(?!\s*%)",
+            clause,
+            re.I,
+        )
+        if m_lt:
+            bound = float(m_lt.group(1))
+            if bound >= 2:
+                return (1.0, max(1.0, bound - 1.0), m_lt.span())
+
+        # 3. Inclusive upper bound: <= 499, up to 499, at most 499
+        m_le = re.search(
+            r"(?:up\s+to|at\s+most|<=)\s*(\d+)(?!\s*%)",
+            clause,
+            re.I,
+        )
+        if m_le:
+            bound = float(m_le.group(1))
+            if bound >= 1:
+                return (1.0, bound, m_le.span())
+
+        # 4. Inclusive lower bound (suffix): 1000+, 1000 or more, 1000 units or more, 1000 and above, 1000+ units
+        m_ge_suf = re.search(
+            r"(?<![\$\d.])(\d+)\s*(?:(?:units?|items?)\s*)?(?:\+|or\s+more|or\s+above|or\s+higher|and\s+above|and\s+over|and\s+up)",
+            clause,
+            re.I,
+        )
+        if m_ge_suf:
+            low = float(m_ge_suf.group(1))
+            if low >= 1:
+                return (low, None, m_ge_suf.span())
+
+        # 5. Inclusive lower bound (prefix): >= 1000, at least 1000, minimum of 1000
+        m_ge_pre = re.search(
+            r"(?:>=|at\s+least|minimum\s+of)\s*(\d+)(?!\s*%)",
+            clause,
+            re.I,
+        )
+        if m_ge_pre:
+            low = float(m_ge_pre.group(1))
+            if low >= 1:
+                return (low, None, m_ge_pre.span())
+
+        # 6. Strict lower bound: > 999, more than 999, greater than 999, over 999, above 999
+        m_gt = re.search(
+            r"(?:more\s+than|greater\s+than|over|above|>(?!=))\s*(\d+)(?!\s*%)",
+            clause,
+            re.I,
+        )
+        if m_gt:
+            low = float(m_gt.group(1)) + 1.0
+            if low >= 2:
+                return (low, None, m_gt.span())
+
+        return None
+
+    @classmethod
+    def _extract_clause_unit_price(cls, clause: str, qty_span: Optional[Tuple[int, int]] = None) -> Optional[float]:
+        """
+        Extracts a unit price from a single tier clause while ignoring non-tier cost parameters
+        (ordering/setup/holding cost, demand) and the matched quantity range span.
+        """
+        work = clause
+        if qty_span is not None:
+            s, e = qty_span
+            work = work[:s] + (" " * (e - s)) + work[e:]
+
+        # Mask out non-tier financial terms if they appeared in the same clause
+        work = re.sub(
+            r"(?:ordering(?:/setup)?\s*cost|order\s*cost|setup\s*(?:cost|expense|fee)|cost\s*per\s*order|cost\s*of\s*placing\s*an?\s*order|holding\s*(?:cost|rate)|carrying\s*(?:cost|rate)|annual\s*demand)\s*(?:is|are|of|=|:)?\s*\$?\s*\d+(?:\.\d+)?%?",
+            " ",
+            work,
+            flags=re.I,
+        )
+
+        # 1. Prefer explicit currency price ($12, $11.50, $11/unit)
+        dollar_matches = list(re.finditer(r"\$\s*(\d+(?:\.\d+)?)", work))
+        if dollar_matches:
+            if qty_span is not None:
+                # Choose the $ price closest to the quantity bound in the clause
+                q_mid = (qty_span[0] + qty_span[1]) / 2.0
+                best_m = min(dollar_matches, key=lambda m: abs(((m.start() + m.end()) / 2.0) - q_mid))
+                return float(best_m.group(1))
+            return float(dollar_matches[-1].group(1))
+
+        # 2. Fallback when '$' is omitted inside a clause that already has a quantity bound
+        if qty_span is not None:
+            m_no_dollar = re.search(
+                r"(?:unit\s*price|price\s*per\s*unit|price|cost|at|for|is|=|:)\s*(?:of\s*|is\s*)?(\d+(?:\.\d+)?)(?!\s*%|\s*units?\b)",
+                work,
+                re.I,
+            )
+            if m_no_dollar:
+                return float(m_no_dollar.group(1))
+
+        return None
+
+    @classmethod
+    def _parse_pricing_tiers(cls, text: str) -> List[Dict[str, Any]]:
+        """
+        Deterministically detects and parses quantity-breakpoint pricing tiers from natural language,
+        whether or not the phrase 'quantity discount' is mentioned.
+        Handles both (quantity -> price) and (price -> quantity) phrasings, ranges, inequalities
+        (<, <=, under, less than, fewer than, up to, +, >=, at least, or more), and multi-line schedules.
+        """
+        # Guard against inline Multicriteria ABC SKU records
+        if re.search(r"\bsku[\s-]*[a-z0-9]+", text, re.I) and re.search(r"criticality|variability|annual\s*dollar\s*usage", text, re.I):
+            return []
+
+        non_tier_param_pat = re.compile(
+            r"\b(?:ordering(?:/setup)?\s*cost|order\s*cost|setup\s*(?:cost|expense|fee)|cost\s*per\s*order|"
+            r"annual\s*demand|monthly\s*demand|weekly\s*demand|daily\s*demand|holding\s*(?:cost|rate)|carrying\s*(?:cost|rate))\b",
+            re.I,
+        )
+
+        # Step 1: Split on strong delimiters (semicolons, newlines, pipes, sentence-ending periods)
+        strong_chunks = [c.strip() for c in re.split(r"[;\n|]+|\.(?!\d)", text) if c and c.strip()]
+
+        # Step 2: Sub-split each strong chunk on commas / 'and' (preserving 'and above', 'and over', 'and up')
+        raw_clauses: List[str] = []
+        for sc in strong_chunks:
+            parts = [
+                p.strip()
+                for p in re.split(r",\s*(?:and\s+)?|\band\b(?!\s*(?:above|over|more|up|higher)\b)", sc, flags=re.I)
+                if p and p.strip()
+            ]
+            # Merge adjacent complementary halves (e.g., "for 500-999 units, $11.50/unit" or "if < 500 units, price is $12")
+            idx = 0
+            while idx < len(parts):
+                cur = parts[idx]
+                cur_qty = cls._extract_qty_bound(cur)
+                cur_price = cls._extract_clause_unit_price(cur, cur_qty[2] if cur_qty else None)
+
+                if idx + 1 < len(parts):
+                    nxt = parts[idx + 1]
+                    nxt_qty = cls._extract_qty_bound(nxt)
+                    nxt_price = cls._extract_clause_unit_price(nxt, nxt_qty[2] if nxt_qty else None)
+
+                    # Merge (qty-only) + (price-only without non-tier cost words)
+                    if cur_qty is not None and cur_price is None and nxt_qty is None and nxt_price is not None and not non_tier_param_pat.search(nxt):
+                        raw_clauses.append(f"{cur}, {nxt}")
+                        idx += 2
+                        continue
+                    # Merge (price-only without non-tier cost words) + (qty-only)
+                    if cur_qty is None and cur_price is not None and not non_tier_param_pat.search(cur) and nxt_qty is not None and nxt_price is None:
+                        raw_clauses.append(f"{cur}, {nxt}")
+                        idx += 2
+                        continue
+
+                raw_clauses.append(cur)
+                idx += 1
+
+        # Step 3: Extract (min_qty, max_qty, unit_price) from each clause
+        schedule: List[Dict[str, Any]] = []
+        seen_keys = set()
+        for cl in raw_clauses:
+            q_info = cls._extract_qty_bound(cl)
+            if q_info is None:
+                continue
+            min_q, max_q, q_span = q_info
+            price = cls._extract_clause_unit_price(cl, q_span)
+            if price is None or price <= 0:
+                continue
+            key = (min_q, max_q)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                schedule.append({
+                    "min_qty": min_q,
+                    "max_qty": max_q,
+                    "unit_price": price,
+                })
+
+        # Step 4: Fallback for "base unit purchase price of $20 with price breaks at 500 ($18) and 1000 ($16)"
+        if len(schedule) < 2:
+            m_base = re.search(
+                r"(?:base\s*price|unit\s*purchase\s*price|regular\s*price|standard\s*price)[^\$\d\n]*?\$?\s*(\d+(?:\.\d+)?)",
+                text,
+                re.I,
+            )
+            breaks = re.findall(
+                r"(?:break|tier|threshold|at\s*least)\s*(\d+)\s*(?:units?)?[^\$\d\n]*?\$\s*(\d+(?:\.\d+)?)",
+                text,
+                re.I,
+            )
+            if m_base and breaks:
+                base_p = float(m_base.group(1))
+                fb_schedule: List[Dict[str, Any]] = [
+                    {"min_qty": 1.0, "max_qty": max(1.0, float(breaks[0][0]) - 1.0), "unit_price": base_p}
+                ]
+                for i in range(len(breaks)):
+                    min_q = float(breaks[i][0])
+                    max_q = float(breaks[i + 1][0]) - 1.0 if i + 1 < len(breaks) else None
+                    fb_schedule.append({"min_qty": min_q, "max_qty": max_q, "unit_price": float(breaks[i][1])})
+                schedule = fb_schedule
+
+        # Sort ascending by min_qty
+        schedule.sort(key=lambda t: (t["min_qty"], t["max_qty"] if t["max_qty"] is not None else float("inf")))
+        return schedule
 
     @classmethod
     def _extract_entity(
@@ -550,6 +830,7 @@ class InventoryDecisionAgent:
         question: str,
         model_type: InventoryModelType,
         uploaded_items: Optional[List[Dict[str, Any]]] = None,
+        uploaded_sales_hits_df: Optional[Any] = None,
     ) -> InputExtractionResult:
         """
         Examines the entire question before declaring any information missing.
@@ -751,86 +1032,98 @@ class InventoryDecisionAgent:
         # 2. Quantity Discount Model
         # -------------------------------------------------------------
         elif model_type == InventoryModelType.QUANTITY_DISCOUNT:
-            # 2.1 Demand
-            dem_res = self._extract_entity(q, [r"annual\s*demand", r"demand\s*(?:is|of|averages)?", r"\bD\b"])
+            # 2.1 Demand (annual, monthly, weekly, or daily)
+            dem_res = self._extract_entity(q, [
+                r"annual\s*demand", r"yearly\s*demand", r"monthly\s*demand",
+                r"weekly\s*demand", r"daily\s*demand", r"annual\s*usage",
+                r"annual\s*requirement", r"annual\s*sales",
+                r"demand\s*per\s*(?:year|month|week|day)",
+                r"demand\s*(?:is|of|averages|amounts\s*to)?", r"\bD\b"
+            ])
+            raw_demand_val: Optional[float] = None
             if dem_res:
-                extracted["annual_demand"] = dem_res[0]
+                raw_demand_val = dem_res[0]
+                raw_matches["annual_demand"] = dem_res[1]
             else:
-                m_sell = re.search(r"(?:sells?|uses?)\s*(\d+(?:\.\d+)?)\s*units", q, re.I)
+                m_sell = re.search(r"(?:sells?|uses?|needs?|requires?)\s*(\d+(?:\.\d+)?)\s*units", q, re.I)
                 if m_sell:
-                    extracted["annual_demand"] = float(m_sell.group(1))
+                    raw_demand_val = float(m_sell.group(1))
+                    raw_matches["annual_demand"] = "sells/uses X units"
+
+            if raw_demand_val is not None:
+                if re.search(r"(?:\bdaily\s+(?:demand|usage|sales)|\bdemand\b[^.\n,;]*?\b(?:per\s+day|/\s*day|daily)\b|units\s*(?:per\s+day|/\s*day))", q, re.I):
+                    extracted["annual_demand"] = raw_demand_val * 365.0
+                    assumptions.append(f"Converted daily demand ({raw_demand_val:,.2f} units/day) to annual demand D = {extracted['annual_demand']:,.2f} units/year.")
+                elif re.search(r"(?:\bweekly\s+(?:demand|usage|sales)|\bdemand\b[^.\n,;]*?\b(?:per\s+week|/\s*week|weekly)\b|units\s*(?:per\s+week|/\s*week))", q, re.I):
+                    extracted["annual_demand"] = raw_demand_val * 52.0
+                    assumptions.append(f"Converted weekly demand ({raw_demand_val:,.2f} units/week) to annual demand D = {extracted['annual_demand']:,.2f} units/year.")
+                elif re.search(r"(?:\bmonthly\s+(?:demand|usage|sales)|\bdemand\b[^.\n,;]*?\b(?:per\s+month|/\s*month|monthly)\b|units\s*(?:per\s+month|/\s*month))", q, re.I):
+                    extracted["annual_demand"] = raw_demand_val * 12.0
+                    assumptions.append(f"Converted monthly demand ({raw_demand_val:,.2f} units/month) to annual demand D = {extracted['annual_demand']:,.2f} units/year.")
                 else:
-                    missing.append("annual_demand")
+                    extracted["annual_demand"] = raw_demand_val
+            else:
+                missing.append("annual_demand")
 
             # 2.2 Ordering Cost (all synonyms)
             ord_res = self._extract_entity(q, [
                 r"ordering/setup\s*cost", r"ordering\s*cost", r"order\s*cost", r"setup\s*cost",
                 r"setup\s*expense", r"cost\s*per\s*order", r"cost\s*of\s*placing\s*an\s*order",
-                r"cost\s*of\s*placing\s*order", r"order\s*fee", r"\bS\b"
+                r"cost\s*of\s*placing\s*order", r"cost\s*to\s*place\s*an\s*order",
+                r"order\s*placement\s*cost", r"ordering\s*charge", r"order\s*fee", r"\bS\b"
             ])
             if ord_res:
                 extracted["ordering_cost"] = ord_res[0]
+                raw_matches["ordering_cost"] = ord_res[1]
             else:
                 missing.append("ordering_cost (or setup cost/expense, cost per order)")
 
             # 2.3 Percentage Holding Cost vs Fixed Holding Cost
             hr_res = self._extract_entity(q, [
                 r"percentage\s*holding\s*cost", r"holding\s*cost\s*rate", r"holding\s*rate",
-                r"carrying\s*cost\s*rate", r"carrying\s*rate", r"annual\s*holding\s*rate"
+                r"carrying\s*cost\s*rate", r"carrying\s*rate", r"annual\s*holding\s*rate",
+                r"annual\s*holding\s*cost", r"annual\s*carrying\s*cost",
+                r"holding\s*cost", r"carrying\s*cost", r"holding\s*percentage",
+                r"carrying\s*percentage", r"\bI\b", r"\bh\b"
             ], is_percentage=True)
-
-            hc_res = self._extract_entity(q, [
-                r"fixed\s*holding\s*cost", r"holding\s*cost\s*per\s*unit", r"fixed\s*carrying\s*cost"
-            ], is_percentage=False, negative_lookahead=r"[^\$0-9\n]*?\d+\s*%")
 
             if hr_res:
                 extracted["holding_cost_rate"] = hr_res[0]
-            elif hc_res:
-                extracted["fixed_holding_cost"] = hc_res[0]
+                raw_matches["holding_cost_rate"] = hr_res[1]
             else:
+                # Generic fallbacks: "holding cost is 20% of unit price", "20% of item price", "20% holding cost"
+                m_pct_hc = re.search(r"(?:holding|carrying)[^.\n;]*?(\d+(?:\.\d+)?)\s*%", q, re.I)
+                if not m_pct_hc:
+                    m_pct_hc = re.search(
+                        r"(\d+(?:\.\d+)?)\s*%\s*(?:of\s*(?:the\s*)?(?:unit\s*|item\s*|purchase\s*)?(?:price|cost)|(?:annual\s*)?(?:holding|carrying))",
+                        q,
+                        re.I,
+                    )
+                if m_pct_hc:
+                    extracted["holding_cost_rate"] = float(m_pct_hc.group(1)) / 100.0
+                    raw_matches["holding_cost_rate"] = "holding cost percentage"
+
+            if "holding_cost_rate" not in extracted:
+                hc_res = self._extract_entity(q, [
+                    r"fixed\s*holding\s*cost", r"holding\s*cost\s*per\s*unit",
+                    r"carrying\s*cost\s*per\s*unit", r"fixed\s*carrying\s*cost",
+                    r"holding\s*cost", r"carrying\s*cost"
+                ], is_percentage=False, negative_lookahead=r"[^\$0-9\n]*?\d+(?:\.\d+)?\s*%")
+                if hc_res:
+                    m_chk_pct = re.search(rf"{hc_res[1]}[^.\n;]*?(\d+(?:\.\d+)?)\s*%", q, re.I)
+                    if not m_chk_pct:
+                        extracted["fixed_holding_cost"] = hc_res[0]
+                        raw_matches["fixed_holding_cost"] = hc_res[1]
+
+            if "holding_cost_rate" not in extracted and "fixed_holding_cost" not in extracted:
                 extracted["holding_cost_rate"] = 0.20
                 assumptions.append("Percentage holding cost not explicitly specified; assumed 20% (0.20) of unit price.")
 
-            # 2.4 Parse Discount Schedule / Quantity Breaks
-            # Support ranges: 1-499 at $20, 500-999 at $18, 1000+ at $16
-            schedule: List[Dict[str, Any]] = []
-
-            tier_range_matches = re.findall(
-                r"(?:quantity\s*break|tier\s*\d+|bracket)?\s*(\d+)\s*(?:-|to)\s*(\d+)[^\$\d\n]*?\$?\s*(\d+(?:\.\d+)?)",
-                q, re.I
-            )
-            for tm in tier_range_matches:
-                schedule.append({
-                    "min_qty": float(tm[0]),
-                    "max_qty": float(tm[1]),
-                    "unit_price": float(tm[2])
-                })
-
-            top_tier = re.search(
-                r"(\d+)\s*(?:\+|or\s*more|and\s*above|and\s*over|>=)[^\$\d\n]*?\$?\s*(\d+(?:\.\d+)?)",
-                q, re.I
-            )
-            if top_tier:
-                schedule.append({
-                    "min_qty": float(top_tier.group(1)),
-                    "max_qty": None,
-                    "unit_price": float(top_tier.group(2))
-                })
-
-            # Check for "price breaks at 500 ($18) and 1000 ($16) with base unit purchase price of $20"
-            if not schedule:
-                m_base = re.search(r"(?:base\s*price|unit\s*purchase\s*price|regular\s*price|standard\s*price)[^\$\d\n]*?\$?\s*(\d+(?:\.\d+)?)", q, re.I)
-                breaks = re.findall(r"(?:break|tier|threshold|at\s*least)?\s*(\d+)\s*(?:units)?[^\$\d\n]*?\$?\s*(\d+(?:\.\d+)?)", q, re.I)
-                if m_base and breaks:
-                    base_p = float(m_base.group(1))
-                    schedule.append({"min_qty": 1.0, "max_qty": float(breaks[0][0]) - 1.0, "unit_price": base_p})
-                    for i in range(len(breaks)):
-                        min_q = float(breaks[i][0])
-                        max_q = float(breaks[i+1][0]) - 1.0 if i + 1 < len(breaks) else None
-                        schedule.append({"min_qty": min_q, "max_qty": max_q, "unit_price": float(breaks[i][1])})
-
+            # 2.4 Parse Pricing Tiers / Quantity Breakpoints (handles any ordering & phrasings)
+            schedule = self._parse_pricing_tiers(q)
             if schedule:
                 extracted["discount_schedule"] = schedule
+                raw_matches["discount_schedule"] = f"Extracted {len(schedule)} pricing tiers"
             else:
                 missing.append("discount_schedule (quantity breaks and unit prices for each tier)")
 
@@ -1327,6 +1620,35 @@ class InventoryDecisionAgent:
             if m_thr_b:
                 extracted["class_b_threshold"] = float(m_thr_b.group(1))
 
+        # -------------------------------------------------------------
+        # 7. Sales & Hits ABCD Multicriteria Classification (Provisional 50/50)
+        # -------------------------------------------------------------
+        elif model_type == InventoryModelType.SALES_HITS_ABCD:
+            if uploaded_sales_hits_df is not None and len(uploaded_sales_hits_df) > 0:
+                extracted["items"] = uploaded_sales_hits_df
+                raw_matches["items"] = f"Uploaded Sales & Hits dataset ({len(uploaded_sales_hits_df)} items)"
+                assumptions.append(
+                    f"Using uploaded Sales & Hits inventory dataset ({len(uploaded_sales_hits_df)} items) preserved in session state."
+                )
+            else:
+                missing.append(
+                    "items (upload a Sales & Hits inventory CSV containing Item Number, Item Name, UoM, Sales ($), and Hits in the sidebar)"
+                )
+
+            # Temporarily preserve provisional 50/50 weights & 70/90/98% cutoffs
+            extracted["w_sales"] = 0.5
+            extracted["w_hits"] = 0.5
+            extracted["cutoffs"] = (0.70, 0.90, 0.98)
+            assumptions.append(
+                "PROVISIONAL METHODOLOGY: Preserving equal 50% Sales / 50% Hits composite weights and 70%/90%/98% cumulative cutoffs pending BAN 517 lecture methodology."
+            )
+
+            # Detect optional specific item lookup (e.g., "Item 1170" or "item #1090")
+            m_item = re.search(r"\bitem\s*(?:number\s*)?#?\s*([A-Za-z0-9_-]*\d+[A-Za-z0-9_-]*)\b", q, re.I)
+            if m_item:
+                extracted["queried_item_number"] = m_item.group(1).strip()
+                raw_matches["queried_item_number"] = m_item.group(1).strip()
+
         return InputExtractionResult(
             model_type=model_type,
             extracted_params=extracted,
@@ -1350,6 +1672,7 @@ class InventoryDecisionAgent:
             InventoryModelType.FIXED_PERIOD_REVIEW: (calculate_periodic_review, "calculate_periodic_review"),
             InventoryModelType.NEWSVENDOR: (calculate_newsvendor, "calculate_newsvendor"),
             InventoryModelType.MULTICRITERIA_CLASSIFICATION: (calculate_multicriteria_abc, "calculate_multicriteria_abc"),
+            InventoryModelType.SALES_HITS_ABCD: (calculate_sales_hits_abcd, "calculate_sales_hits_abcd"),
         }
         return mapping[model_type]
 
@@ -1433,6 +1756,11 @@ class InventoryDecisionAgent:
                 checks.append(VerificationCheck("Non-Empty Portfolio", False, "At least one SKU is required", "ERROR"))
             if abs(sum(res.weights_pct.values()) - 100.0) > 0.01:
                 checks.append(VerificationCheck("Weight Sum Check", False, "Criteria weights must sum to 100%", "ERROR"))
+
+        elif model_type == InventoryModelType.SALES_HITS_ABCD:
+            assert isinstance(res, SalesHitsABCDResult)
+            if res.total_items <= 0:
+                checks.append(VerificationCheck("Non-Empty Portfolio", False, "At least one inventory item is required", "ERROR"))
 
         all_passed = all(c.passed for c in checks if c.severity == "ERROR")
         return VerificationSummary(
@@ -1519,24 +1847,99 @@ class InventoryDecisionAgent:
 
         elif model_type == InventoryModelType.QUANTITY_DISCOUNT:
             assert isinstance(res, QuantityDiscountResult)
-            headline = f"Order {res.optimal_order_quantity:,.0f} units at ${res.optimal_unit_price:.2f}/unit (Tier {res.optimal_tier_id}) to save ${res.annual_savings:,.2f}/yr ({res.percentage_savings:.1f}%)."
-            derivation = (
-                f"All-Units Discount Optimization:\n"
-                f"  Evaluated each price tier for unconstrained EOQ vs tier breakpoint.\n"
-                f"  Winning Tier {res.optimal_tier_id}: Price = ${res.optimal_unit_price:.2f}, Batch Size Q* = {res.optimal_order_quantity:,.0f} units.\n"
-                f"  Total Cost = Annual Purchase (${res.optimal_purchase_cost:,.2f}) + Setup (${res.optimal_ordering_cost:,.2f}) + Holding (${res.optimal_holding_cost:,.2f}) = ${res.optimal_total_cost:,.2f}."
+            orders_per_yr = res.annual_demand / res.optimal_order_quantity
+            cycle_days = (res.optimal_order_quantity / res.annual_demand) * 365.0
+            avg_cycle_inv_units = res.optimal_order_quantity / 2.0
+            avg_cycle_inv_dollars = avg_cycle_inv_units * res.optimal_unit_price
+
+            headline = (
+                f"Order {res.optimal_order_quantity:,.0f} units at ${res.optimal_unit_price:,.2f}/unit "
+                f"(Tier {res.optimal_tier_id}) for a minimum Total Annual Cost of ${res.optimal_total_cost:,.2f} "
+                f"(saving ${res.annual_savings:,.2f}/yr or {res.percentage_savings:.2f}% vs. Tier 1 baseline)."
             )
+
+            h_desc = (
+                f"I = {res.holding_cost_rate*100:.1f}% of unit price (H_i = I * P_i)"
+                if res.holding_cost_rate is not None
+                else f"Fixed H = ${res.fixed_holding_cost:,.4f}/unit/year"
+            )
+            tier_deriv_lines = [
+                "All-Units Quantity Discount Optimization:",
+                f"  Annual Demand (D)   = {res.annual_demand:,.2f} units/year",
+                f"  Ordering Cost (S)   = ${res.ordering_cost:,.2f} per order",
+                f"  Holding Cost Basis  = {h_desc}",
+                "",
+                "Step-by-Step Tier Evaluation (Holding Cost, Unconstrained EOQ, Feasibility & Total Annual Cost):",
+            ]
+            for t in res.tiers:
+                rng_str = f"{t.min_qty:,.0f}-{t.max_qty:,.0f}" if t.max_qty is not None else f"{t.min_qty:,.0f}+"
+                if t.eoq_unconstrained < t.min_qty:
+                    feas_note = f"EOQ ({t.eoq_unconstrained:,.2f}) < min ({t.min_qty:,.0f}) -> Adjusted to breakpoint Q = {t.candidate_qty:,.0f}"
+                elif t.max_qty is not None and t.eoq_unconstrained > t.max_qty:
+                    feas_note = f"EOQ ({t.eoq_unconstrained:,.2f}) > max ({t.max_qty:,.0f}) -> Infeasible (baseline boundary Q = {t.candidate_qty:,.0f})"
+                else:
+                    feas_note = f"EOQ ({t.eoq_unconstrained:,.2f}) within [{rng_str}] -> Feasible EOQ"
+                opt_tag = "  <-- OPTIMAL" if t.tier_id == res.optimal_tier_id else ""
+                tier_deriv_lines.append(
+                    f"  Tier {t.tier_id} ({rng_str} units @ ${t.unit_price:,.2f}): "
+                    f"H_{t.tier_id} = ${t.holding_cost:,.2f}/unit/yr | EOQ_{t.tier_id} = {t.eoq_unconstrained:,.2f} ({feas_note})"
+                )
+                tier_deriv_lines.append(
+                    f"    TAC_{t.tier_id}(Q={t.candidate_qty:,.2f}) = "
+                    f"Purchase (${t.annual_purchase_cost:,.2f}) + Ordering (${t.annual_ordering_cost:,.2f}) + Holding (${t.annual_holding_cost:,.2f}) "
+                    f"= ${t.total_annual_cost:,.2f}{opt_tag}"
+                )
+            tier_deriv_lines.append("")
+            tier_deriv_lines.append(
+                f"Optimal Decision: Tier {res.optimal_tier_id}, Q* = {res.optimal_order_quantity:,.2f} units "
+                f"@ ${res.optimal_unit_price:,.2f}/unit -> Minimum Total Annual Cost = ${res.optimal_total_cost:,.2f}."
+            )
+            derivation = "\n".join(tier_deriv_lines)
+
             numeric_dict = {
-                "Recommended Tier": f"Tier {res.optimal_tier_id}",
-                "Optimal Order Quantity": f"{res.optimal_order_quantity:,.0f} units",
-                "Unit Purchase Price": f"${res.optimal_unit_price:.2f}",
-                "Total Annual Cost": f"${res.optimal_total_cost:,.2f}",
-                "Baseline Total Cost (No Discount)": f"${res.baseline_total_cost:,.2f}",
-                "Annual Net Savings": f"${res.annual_savings:,.2f} ({res.percentage_savings:.1f}%)"
+                "Optimal Order Quantity (Q*)": f"{res.optimal_order_quantity:,.0f} units",
+                "Total Annual Cost (TAC*)": f"${res.optimal_total_cost:,.2f}",
+                "Recommended Pricing Tier": f"Tier {res.optimal_tier_id} (${res.optimal_unit_price:,.2f}/unit)",
+                "Annual Purchasing Cost": f"${res.optimal_purchase_cost:,.2f}",
+                "Annual Ordering Cost": f"${res.optimal_ordering_cost:,.2f}",
+                "Annual Holding Cost": f"${res.optimal_holding_cost:,.2f}",
+                "Baseline Total Cost (Tier 1)": f"${res.baseline_total_cost:,.2f}",
+                "Annual Net Savings vs. Baseline": f"${res.annual_savings:,.2f} ({res.percentage_savings:.2f}%)",
+                "Order Frequency & Cycle Time": f"{orders_per_yr:.2f} orders/yr (every {cycle_days:.1f} days)",
             }
+
+            # Identify next-best feasible tier for trade-off insight
+            other_feasible = [t for t in res.tiers if t.is_feasible and t.tier_id != res.optimal_tier_id]
+            tradeoff_msg = (
+                f"**Purchasing vs. Carrying Cost Trade-Off:** Ordering {res.optimal_order_quantity:,.0f} units at Tier {res.optimal_tier_id} "
+                f"(${res.optimal_unit_price:,.2f}/unit) achieves a Total Annual Cost of **${res.optimal_total_cost:,.2f}**, "
+                f"saving **${res.annual_savings:,.2f}/year ({res.percentage_savings:.2f}%)** versus the Tier 1 baseline (${res.baseline_total_cost:,.2f})."
+            )
+            if other_feasible:
+                next_best = min(other_feasible, key=lambda t: t.total_annual_cost)
+                diff_total = next_best.total_annual_cost - res.optimal_total_cost
+                diff_hold = res.optimal_holding_cost - next_best.annual_holding_cost
+                diff_purch = next_best.annual_purchase_cost - res.optimal_purchase_cost
+                diff_ord = next_best.annual_ordering_cost - res.optimal_ordering_cost
+                tradeoff_msg += (
+                    f" Compared with the next-best feasible option (Tier {next_best.tier_id}, Q = {next_best.candidate_qty:,.2f} units, "
+                    f"TAC = ${next_best.total_annual_cost:,.2f}), stepping up to Q* = {res.optimal_order_quantity:,.0f} units "
+                    f"{'increases' if diff_hold >= 0 else 'reduces'} holding cost by ${abs(diff_hold):,.2f}/yr, "
+                    f"which is outweighed by ${diff_purch:,.2f}/yr in purchase savings and ${diff_ord:,.2f}/yr in ordering cost savings "
+                    f"(net gain: **${diff_total:,.2f}/yr**)."
+                )
+
             insights = [
-                f"Discount Trade-off: Increasing order batch from baseline yields substantial purchase cost discounts that outweigh increased carrying costs.",
-                f"Cash & Working Capital: Storing {res.optimal_order_quantity:,.0f} units will tie up ${res.optimal_order_quantity * res.optimal_unit_price / 2:,.2f} in average cycle inventory. Ensure warehouse capacity is sufficient."
+                tradeoff_msg,
+                (
+                    f"**Working Capital & Warehouse Capacity:** Ordering {res.optimal_order_quantity:,.0f} units per replenishment "
+                    f"implies an average cycle inventory of **{avg_cycle_inv_units:,.0f} units** (**${avg_cycle_inv_dollars:,.2f}** tied up in working capital) "
+                    f"and peak receipt storage of {res.optimal_order_quantity:,.0f} units. Confirm warehouse space, cash flow, and shelf-life constraints before committing."
+                ),
+                (
+                    f"**Replenishment Cadence:** Place **{orders_per_yr:.2f} orders per year** (approximately once every **{cycle_days:.1f} days**). "
+                    f"Fewer, larger orders reduce receiving/administrative workload while capturing supplier volume pricing."
+                ),
             ]
 
         elif model_type == InventoryModelType.SAFETY_STOCK_ROP:
@@ -1670,11 +2073,95 @@ class InventoryDecisionAgent:
             }
             insights = generate_multicriteria_managerial_insights(res)
 
+        elif model_type == InventoryModelType.SALES_HITS_ABCD:
+            assert isinstance(res, SalesHitsABCDResult)
+            cs = res.class_summary
+            if res.queried_item_record is not None:
+                qr = res.queried_item_record
+                headline = (
+                    f"Item {qr['Item Number']} ({qr['Item Name']}) is classified as Final Multicriteria Class {qr['Multicriteria Class']} "
+                    f"(Matrix {qr['Matrix Class']}: Sales Class {qr['Sales Class']}, Hits Class {qr['Hits Class']}) — "
+                    f"Sales ${qr['Sales ($)']:,.2f} (Rank #{qr['Sales Rank']}), Hits {qr['Hits']:,.0f} (Rank #{qr['Hits Rank']}), "
+                    f"Composite Score {qr['Composite Score']:.6f} (Rank #{qr['Composite Rank']} of {res.total_items}). "
+                    f"[Provisional 50/50 Methodology]"
+                )
+            else:
+                headline = (
+                    f"Classified all {res.total_items} inventory items (${res.total_sales:,.2f} total sales, {res.total_hits:,.0f} total hits) "
+                    f"into Class A ({cs['A']['count']} items, {cs['A']['pct_sales']:.2f}% sales), "
+                    f"Class B ({cs['B']['count']} items, {cs['B']['pct_sales']:.2f}% sales), "
+                    f"Class C ({cs['C']['count']} items, {cs['C']['pct_sales']:.2f}% sales), and "
+                    f"Class D ({cs['D']['count']} items, {cs['D']['pct_sales']:.2f}% sales). "
+                    f"[Provisional 50/50 Composite Methodology]"
+                )
+
+            item_detail_block = ""
+            if res.queried_item_record is not None:
+                qr = res.queried_item_record
+                item_detail_block = (
+                    f"\nQueried Item Verification (Item {qr['Item Number']} — {qr['Item Name']}):\n"
+                    f"  Sales ($): ${qr['Sales ($)']:,.2f} | Sales Rank: #{qr['Sales Rank']} | Sales Share: {qr['Sales Share %']:.4f}% | Cum Sales: {qr['Cumulative Sales %']:.2f}% | Sales Class: {qr['Sales Class']}\n"
+                    f"  Hits: {qr['Hits']:,.0f} | Hits Rank: #{qr['Hits Rank']} | Hits Share: {qr['Hits Share %']:.4f}% | Cum Hits: {qr['Cumulative Hits %']:.2f}% | Hits Class: {qr['Hits Class']}\n"
+                    f"  Composite Score: {qr['Composite Score']:.6f} | Composite Rank: #{qr['Composite Rank']} | Cum Composite: {qr['Cumulative Composite %']:.2f}% | Multicriteria Class: {qr['Multicriteria Class']} (Matrix: {qr['Matrix Class']})\n"
+                )
+
+            summary_lines = "\n".join([
+                f"  Class {c}: {cs[c]['count']:>3d} items ({cs[c]['pct_items']:>5.2f}%) | Sales=${cs[c]['total_sales']:>13,.2f} ({cs[c]['pct_sales']:>5.2f}%) | Hits={cs[c]['total_hits']:>6,.0f} ({cs[c]['pct_hits']:>5.2f}%)"
+                for c in ("A", "B", "C", "D")
+            ])
+            derivation = (
+                f"Sales ($) & Hits ABCD Multicriteria Classification [PROVISIONAL METHODOLOGY]:\n"
+                f"  1. Sales Share_i = Sales_i / sum(Sales)  |  Hits Share_i = Hits_i / sum(Hits)\n"
+                f"  2. Composite Score_i = {res.w_sales:.2f} * Sales Share_i + {res.w_hits:.2f} * Hits Share_i\n"
+                f"  3. Pareto Cutoffs (Provisional): A <= {res.cutoffs[0]*100:.0f}%, B <= {res.cutoffs[1]*100:.0f}%, C <= {res.cutoffs[2]*100:.0f}%, D > {res.cutoffs[2]*100:.0f}%\n"
+                f"{item_detail_block}\n"
+                f"Portfolio ABCD Summary ({res.total_items} items, Total Sales = ${res.total_sales:,.2f}, Total Hits = {res.total_hits:,.0f}):\n"
+                f"{summary_lines}"
+            )
+            numeric_dict = {
+                "Total Items Classified": f"{res.total_items:,}",
+                "Total Portfolio Sales": f"${res.total_sales:,.2f}",
+                "Total Pick Hits": f"{res.total_hits:,.0f}",
+                "Class A Items": f"{cs['A']['count']} ({cs['A']['pct_items']:.2f}% items, {cs['A']['pct_sales']:.2f}% sales)",
+                "Class B Items": f"{cs['B']['count']} ({cs['B']['pct_items']:.2f}% items, {cs['B']['pct_sales']:.2f}% sales)",
+                "Class C Items": f"{cs['C']['count']} ({cs['C']['pct_items']:.2f}% items, {cs['C']['pct_sales']:.2f}% sales)",
+                "Class D Items": f"{cs['D']['count']} ({cs['D']['pct_items']:.2f}% items, {cs['D']['pct_sales']:.2f}% sales)",
+            }
+            insights = [
+                f"**Provisional Methodology Notice:** Current ABCD classifications use the preserved provisional 50/50 composite-score Pareto rules (70%/90%/98% cutoffs) pending final BAN 517 lecture specification.",
+                f"**Class A Portfolio Concentration ({cs['A']['count']} items — {cs['A']['pct_items']:.2f}% of catalog):** Drives **${cs['A']['total_sales']:,.2f} ({cs['A']['pct_sales']:.2f}%)** of total sales and **{cs['A']['total_hits']:,.0f} ({cs['A']['pct_hits']:.2f}%)** of pick hits. Implement continuous review `(s, Q)`, weekly cycle counting (>=99.5% IRA), Golden Zone warehouse slotting, and suggested 95%–99% cycle service levels *(Management Recommendation — not a mathematically optimized service level)*.",
+                f"**Class B Control Policy ({cs['B']['count']} items — ${cs['B']['total_sales']:,.2f}, {cs['B']['pct_sales']:.2f}% sales):** Manage via periodic review `(R, S)` or automated reorder-point controls with monthly cycle counts and suggested 90%–95% service levels *(Management Recommendation)*.",
+                f"**Class C & D Long Tail ({cs['C']['count']} Class C + {cs['D']['count']} Class D = {cs['C']['count'] + cs['D']['count']} items, {cs['C']['pct_sales'] + cs['D']['pct_sales']:.2f}% sales):** Simplify replenishment using min-max / two-bin bulk ordering for Class C and review the {cs['D']['count']} Class D items (${cs['D']['total_sales']:,.2f}, {cs['D']['pct_sales']:.2f}% sales) for SKU rationalization, make-to-order conversion, or clearance.",
+            ]
+
         # Audit formatting
         audit_lines = [f"[{'PASS' if c.passed else 'FAIL'}] {c.name}: {c.message}" for c in verification.checks]
 
         # Assemble markdown report
         extra_md_sections = []
+        if model_type == InventoryModelType.QUANTITY_DISCOUNT and isinstance(res, QuantityDiscountResult):
+            qd_rows = [
+                "| Tier | Quantity Range | Unit Price | Tier Holding Cost (H) | Unconstrained EOQ | EOQ Feasible? | Candidate Qty (Q) | Purchasing Cost | Ordering Cost | Holding Cost | Total Annual Cost | Status |",
+                "|:---:|:---|---:|---:|---:|:---:|---:|---:|---:|---:|---:|:---:|",
+            ]
+            for t in res.tiers:
+                rng_str = f"{t.min_qty:,.0f} – {t.max_qty:,.0f}" if t.max_qty is not None else f"{t.min_qty:,.0f}+"
+                eoq_in_range = (t.eoq_unconstrained >= t.min_qty) and (t.max_qty is None or t.eoq_unconstrained <= t.max_qty)
+                if eoq_in_range:
+                    feas_lbl = "Yes (EOQ)"
+                elif t.eoq_unconstrained < t.min_qty:
+                    feas_lbl = "No (Breakpoint)"
+                else:
+                    feas_lbl = "No (> Max)"
+                status_lbl = "**OPTIMAL**" if t.tier_id == res.optimal_tier_id else ("Feasible" if t.is_feasible else "Infeasible")
+                qd_rows.append(
+                    f"| Tier {t.tier_id} | {rng_str} | ${t.unit_price:,.2f} | ${t.holding_cost:,.2f} | "
+                    f"{t.eoq_unconstrained:,.2f} | {feas_lbl} | {t.candidate_qty:,.2f} | "
+                    f"${t.annual_purchase_cost:,.2f} | ${t.annual_ordering_cost:,.2f} | ${t.annual_holding_cost:,.2f} | "
+                    f"**${t.total_annual_cost:,.2f}** | {status_lbl} |"
+                )
+            extra_md_sections.append("## Pricing Tier Comparison Table\n\n" + "\n".join(qd_rows))
+
         if model_type == InventoryModelType.MULTICRITERIA_CLASSIFICATION and isinstance(res, MulticriteriaABCResult):
             top_steps_md = build_top_sku_step_by_step_derivation(res)["markdown"]
             md_table_rows = [
@@ -1688,6 +2175,17 @@ class InventoryDecisionAgent:
                 )
             extra_md_sections.append(top_steps_md)
             extra_md_sections.append("## Ranked Multicriteria ABC Classification Table\n\n" + "\n".join(md_table_rows))
+
+        if model_type == InventoryModelType.SALES_HITS_ABCD and isinstance(res, SalesHitsABCDResult):
+            sh_rows = [
+                "| Class | Item Count | % of Items | Total Sales ($) | % of Sales | Total Hits | % of Hits |",
+                "|:---:|---:|---:|---:|---:|---:|---:|",
+            ]
+            for _, sr in res.summary_df.iterrows():
+                sh_rows.append(
+                    f"| **{sr['Class']}** | {sr['Item Count']} | {sr['% of Items']} | {sr['Total Sales ($)']} | {sr['% of Sales']} | {sr['Total Hits']} | {sr['% of Hits']} |"
+                )
+            extra_md_sections.append("## Sales & Hits ABCD Portfolio Summary (Provisional 50/50 Methodology)\n\n" + "\n".join(sh_rows))
 
         report_sections = [
             f"# Supply Chain Inventory Decision Report",
@@ -1727,6 +2225,7 @@ class InventoryDecisionAgent:
         self,
         question: str,
         uploaded_items: Optional[List[Dict[str, Any]]] = None,
+        uploaded_sales_hits_df: Optional[Any] = None,
     ) -> AgentResponse:
         """
         Executes the entire 7-stage architecture:
@@ -1735,14 +2234,25 @@ class InventoryDecisionAgent:
         pipeline_trace = []
         pipeline_trace.append(f"[Stage 1 - Input]: Received question: '{question}'")
         if uploaded_items:
-            pipeline_trace.append(f"[Stage 1b - Session Context]: {len(uploaded_items)} uploaded SKU records available.")
+            pipeline_trace.append(f"[Stage 1b - Session Context]: {len(uploaded_items)} uploaded 6-column SKU records available.")
+        if uploaded_sales_hits_df is not None and len(uploaded_sales_hits_df) > 0:
+            pipeline_trace.append(f"[Stage 1b - Session Context]: {len(uploaded_sales_hits_df)} uploaded Sales & Hits ABCD records available.")
 
         # 1. Identify Model
-        model_id = self.identify_model(question, has_uploaded_items=bool(uploaded_items))
+        model_id = self.identify_model(
+            question,
+            has_uploaded_items=bool(uploaded_items),
+            has_sales_hits_data=bool(uploaded_sales_hits_df is not None and len(uploaded_sales_hits_df) > 0),
+        )
         pipeline_trace.append(f"[Stage 2 - Identify Model]: Classified as '{model_id.selected_model.value}' (Confidence: {model_id.confidence*100:.0f}%)")
 
         # 2. Extract Inputs
-        input_ext = self.extract_inputs(question, model_id.selected_model, uploaded_items=uploaded_items)
+        input_ext = self.extract_inputs(
+            question,
+            model_id.selected_model,
+            uploaded_items=uploaded_items,
+            uploaded_sales_hits_df=uploaded_sales_hits_df,
+        )
         pipeline_trace.append(f"[Stage 3 - Extract Inputs]: Extracted {len(input_ext.extracted_params)} parameters. Missing: {input_ext.missing_required_params or 'None'}")
 
         # If critical required parameters are missing, handle gracefully

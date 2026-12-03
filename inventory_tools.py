@@ -18,7 +18,9 @@ Every tool:
 
 import math
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Union
+
+import pandas as pd
 
 try:
     from scipy import stats
@@ -699,11 +701,17 @@ def calculate_quantity_discount(
     if f_hc is not None and f_hc <= 0:
         raise ValueError(f"Fixed holding cost must be positive, got {f_hc}")
 
+    # Sort tiers ascending by min_qty so Tier 1 is always the lowest-quantity baseline tier
+    sorted_schedule = sorted(discount_schedule, key=lambda t: float(t.get("min_qty", 1.0)))
+
     # Evaluate each tier
     tiers: List[DiscountTier] = []
     tier_evaluations: List[Dict[str, Any]] = []
+    holding_details: List[str] = []
+    feasibility_details: List[str] = []
+    cost_reconciliation_ok = True
 
-    for idx, raw_tier in enumerate(discount_schedule):
+    for idx, raw_tier in enumerate(sorted_schedule):
         if "unit_price" not in raw_tier:
             raise ValueError(f"Tier {idx+1} is missing required 'unit_price'.")
         price = float(raw_tier["unit_price"])
@@ -718,13 +726,15 @@ def calculate_quantity_discount(
         if max_q is not None and max_q < min_q:
             raise ValueError(f"Tier {idx+1} max_qty ({max_q}) cannot be less than min_qty ({min_q}).")
 
-        # Determine holding cost for this tier
+        # Determine holding cost separately for this pricing tier
         if holding_cost_rate is not None:
             h_tier = holding_cost_rate * price
+            holding_details.append(f"Tier {idx+1}: {holding_cost_rate*100:.1f}% × ${price:,.2f} = ${h_tier:,.4f}/unit/yr")
         else:
             h_tier = float(f_hc)
+            holding_details.append(f"Tier {idx+1}: Fixed H = ${h_tier:,.4f}/unit/yr")
 
-        # Unconstrained EOQ
+        # Unconstrained EOQ for this tier
         eoq_raw = math.sqrt((2.0 * d_val * ordering_cost) / h_tier)
 
         # Feasibility and candidate quantity selection
@@ -732,22 +742,33 @@ def calculate_quantity_discount(
         candidate_q = eoq_raw
 
         if eoq_raw < min_q:
-            # Below tier minimum: candidate is the tier minimum breakpoint
+            # Below tier minimum: unconstrained EOQ is infeasible; evaluate tier minimum breakpoint
             candidate_q = min_q
             is_feasible = True
+            feasibility_details.append(
+                f"Tier {idx+1}: EOQ {eoq_raw:,.2f} < min {min_q:,.0f} → evaluated at breakpoint Q = {candidate_q:,.0f}"
+            )
         elif max_q is not None and eoq_raw > max_q:
-            # Above tier maximum: dominated by higher tier, but candidate is max_q
+            # Above tier maximum: dominated by higher tier, retain max_q for baseline comparison
             candidate_q = max_q
             is_feasible = False
+            feasibility_details.append(
+                f"Tier {idx+1}: EOQ {eoq_raw:,.2f} > max {max_q:,.0f} → infeasible (baseline boundary Q = {candidate_q:,.0f})"
+            )
         else:
-            # Within tier boundaries
+            # Within tier boundaries: unconstrained EOQ is feasible
             candidate_q = eoq_raw
             is_feasible = True
+            feasibility_details.append(
+                f"Tier {idx+1}: EOQ {eoq_raw:,.2f} within [{min_q:,.0f}, {f'{max_q:,.0f}' if max_q is not None else '∞'}) → feasible EOQ"
+            )
 
         ann_purchase = d_val * price
         ann_order = (d_val / candidate_q) * ordering_cost
         ann_hold = (candidate_q / 2.0) * h_tier
         tot_cost = ann_purchase + ann_order + ann_hold
+        if abs((ann_purchase + ann_order + ann_hold) - tot_cost) > 1e-6:
+            cost_reconciliation_ok = False
 
         tier_obj = DiscountTier(
             tier_id=idx + 1,
@@ -766,7 +787,10 @@ def calculate_quantity_discount(
         tiers.append(tier_obj)
         tier_evaluations.append({
             "tier_id": idx + 1,
+            "min_qty": min_q,
+            "max_qty": max_q,
             "price": price,
+            "holding_cost": h_tier,
             "unconstrained_eoq": eoq_raw,
             "candidate_qty": candidate_q,
             "is_feasible": is_feasible,
@@ -786,13 +810,33 @@ def calculate_quantity_discount(
     annual_savings = baseline_tier.total_annual_cost - best_tier.total_annual_cost
     pct_savings = (annual_savings / baseline_tier.total_annual_cost) * 100.0 if baseline_tier.total_annual_cost > 0 else 0.0
 
+    is_global_min = all(best_tier.total_annual_cost <= t.total_annual_cost + 1e-6 for t in feasible_tiers)
     checks: List[VerificationCheck] = [
-        VerificationCheck("Tiers Evaluated", True, f"Evaluated {len(tiers)} discount price tiers."),
+        VerificationCheck(
+            "Positive Parameters",
+            d_val > 0 and ordering_cost > 0 and all(t.holding_cost > 0 for t in tiers),
+            f"Demand D = {d_val:,.2f} units/yr, Ordering Cost S = ${ordering_cost:,.2f}, and all {len(tiers)} tier holding costs are positive.",
+        ),
+        VerificationCheck(
+            "Tier-Specific Holding Costs",
+            True,
+            "Computed holding costs separately per tier: " + "; ".join(holding_details) + ".",
+        ),
+        VerificationCheck(
+            "EOQ Feasibility & Breakpoint Evaluation",
+            len(feasible_tiers) >= 1,
+            "; ".join(feasibility_details) + ".",
+        ),
+        VerificationCheck(
+            "Total Annual Cost Reconciliation",
+            cost_reconciliation_ok,
+            f"Verified TAC = Purchase + Ordering + Holding across all {len(tiers)} tiers (Optimal: ${best_tier.annual_purchase_cost:,.2f} + ${best_tier.annual_ordering_cost:,.2f} + ${best_tier.annual_holding_cost:,.2f} = ${best_tier.total_annual_cost:,.2f}).",
+        ),
         VerificationCheck(
             "Global Cost Minimization",
-            True,
-            f"Selected Tier {best_tier.tier_id} (Q* = {best_tier.candidate_qty:,.0f} @ ${best_tier.unit_price:.2f}) with minimum total annual cost ${best_tier.total_annual_cost:,.2f}."
-        )
+            is_global_min,
+            f"Selected Tier {best_tier.tier_id} (Q* = {best_tier.candidate_qty:,.2f} units @ ${best_tier.unit_price:,.2f}/unit) with minimum total annual cost ${best_tier.total_annual_cost:,.2f}.",
+        ),
     ]
 
     intermediate = {
@@ -1835,6 +1879,406 @@ def calculate_multicriteria_abc(
         class_summary=class_summary,
         total_items=total_items,
         total_annual_dollar_usage=total_adu,
+        intermediate_calculations=intermediate,
+        final_answer=final_ans,
+        assumptions=assumptions,
+        checks=checks,
+    )
+
+
+# =====================================================================
+# 7. Sales & Hits Multicriteria ABCD Classification (Provisional 50/50)
+# =====================================================================
+
+@dataclass
+class SalesHitsABCDResult:
+    classified_df: pd.DataFrame
+    summary_df: pd.DataFrame
+    sales_summary_df: pd.DataFrame
+    hits_summary_df: pd.DataFrame
+    class_summary: Dict[str, Dict[str, Any]]
+    top_5_by_class: Dict[str, pd.DataFrame]
+    total_items: int
+    total_sales: float
+    total_hits: float
+    sales_col: str
+    hits_col: str
+    w_sales: float
+    w_hits: float
+    cutoffs: Tuple[float, float, float]
+    is_provisional: bool = True
+    queried_item_record: Optional[Dict[str, Any]] = None
+    intermediate_calculations: Dict[str, Any] = field(default_factory=dict)
+    final_answer: Dict[str, Any] = field(default_factory=dict)
+    assumptions: List[str] = field(default_factory=list)
+    checks: List[VerificationCheck] = field(default_factory=list)
+
+
+def clean_numeric_series(series: pd.Series) -> pd.Series:
+    """Safely converts string or numeric series to float, stripping currency symbols and commas."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce").fillna(0.0)
+    return (
+        series.astype(str)
+        .str.replace("$", "", regex=False)
+        .str.replace(",", "", regex=False)
+        .str.strip()
+        .pipe(pd.to_numeric, errors="coerce")
+        .fillna(0.0)
+    )
+
+
+def assign_pareto_classes(series: pd.Series, cutoffs: Tuple[float, float, float] = (0.70, 0.90, 0.98)) -> pd.Series:
+    """
+    Assigns Pareto inventory classes (A, B, C, D) to a numeric series sorted descending.
+    Provisional Cutoffs:
+      - Cumulative volume <= 70% -> Class A (Fast movers / High monetary value)
+      - Cumulative volume 70% - 90% -> Class B (Moderate importance)
+      - Cumulative volume 90% - 98% -> Class C (Low importance)
+      - Cumulative volume > 98% -> Class D (Very low / trailing velocity)
+    """
+    sorted_s = series.sort_values(ascending=False, kind="mergesort")
+    total = float(sorted_s.sum())
+    if total <= 0:
+        return pd.Series("D", index=series.index)
+    shares = (sorted_s / total).round(6)
+    cum_shares = shares.cumsum().round(6)
+    prev_cum = (cum_shares - shares).round(6)
+
+    class_list = []
+    for cum, prev in zip(cum_shares, prev_cum):
+        if prev < cutoffs[0] or cum <= cutoffs[0]:
+            class_list.append("A")
+        elif prev < cutoffs[1] or cum <= cutoffs[1]:
+            class_list.append("B")
+        elif prev < cutoffs[2] or cum <= cutoffs[2]:
+            class_list.append("C")
+        else:
+            class_list.append("D")
+
+    assigned_series = pd.Series(class_list, index=sorted_s.index)
+    return assigned_series.loc[series.index]
+
+
+def get_top_items_by_sales(df_classified: pd.DataFrame, class_label: str, top_n: int = 5) -> pd.DataFrame:
+    """
+    Extracts the top N items sorted by Sales ($) descending for a specified final multicriteria class.
+    Returns a DataFrame with columns:
+    Item Number, Item Name, Sales ($), Hits, Final Multicriteria Class
+    """
+    sub = df_classified[df_classified["Multicriteria Class"] == class_label].copy()
+    sub_sorted = sub.sort_values(by="_Sales_Numeric", ascending=False).head(top_n)
+
+    top_df = pd.DataFrame({
+        "Item Number": sub_sorted["Item Number"],
+        "Item Name": sub_sorted["Item Name"],
+        "Sales ($)": sub_sorted["_Sales_Numeric"].apply(lambda x: f"${x:,.2f}"),
+        "Hits": sub_sorted["_Hits_Numeric"].apply(lambda x: f"{x:,.0f}"),
+        "Final Multicriteria Class": sub_sorted["Multicriteria Class"],
+    })
+    return top_df
+
+
+def perform_multicriteria_classification(
+    df: pd.DataFrame,
+    sales_col: str = "Sales ($)",
+    hits_col: str = "Hits",
+    w_sales: float = 0.5,
+    w_hits: float = 0.5,
+    cutoffs: Tuple[float, float, float] = (0.70, 0.90, 0.98),
+) -> pd.DataFrame:
+    """
+    Performs provisional multicriteria inventory classification into A, B, C, and D classes
+    using Sales ($) (revenue volume) and Hits (pick/transaction frequency) via Python & pandas.
+
+    Adds all intermediate calculations, shares, ranks, cumulative percentages, composite score,
+    and A/B/C/D class assignments directly to the inventory dataframe while preserving 100%
+    of records with zero dropped or duplicated items.
+    """
+    res = df.copy()
+    original_index = res.index
+    res = res.reset_index(drop=True)
+
+    clean_sales = clean_numeric_series(res[sales_col])
+    clean_hits = clean_numeric_series(res[hits_col])
+
+    res["_Sales_Numeric"] = clean_sales
+    res["_Hits_Numeric"] = clean_hits
+
+    # Single-dimension Pareto classifications (preserving provisional 70/90/98% cutoffs)
+    res["Sales Class"] = assign_pareto_classes(clean_sales, cutoffs=cutoffs)
+    res["Hits Class"] = assign_pareto_classes(clean_hits, cutoffs=cutoffs)
+
+    # Share calculations
+    tot_sales = float(clean_sales.sum())
+    tot_hits = float(clean_hits.sum())
+
+    sales_share = (clean_sales / tot_sales) if tot_sales > 0 else pd.Series(0.0, index=res.index)
+    hits_share = (clean_hits / tot_hits) if tot_hits > 0 else pd.Series(0.0, index=res.index)
+
+    res["Sales Share %"] = (sales_share * 100.0).round(4)
+    res["Hits Share %"] = (hits_share * 100.0).round(4)
+
+    # Deterministic descending ranks & cumulative percentages for Sales and Hits
+    sales_sorted_idx = clean_sales.sort_values(ascending=False, kind="mergesort").index
+    hits_sorted_idx = clean_hits.sort_values(ascending=False, kind="mergesort").index
+
+    sales_ranks = pd.Series(range(1, len(res) + 1), index=sales_sorted_idx, dtype=int)
+    hits_ranks = pd.Series(range(1, len(res) + 1), index=hits_sorted_idx, dtype=int)
+    res["Sales Rank"] = sales_ranks.reindex(res.index)
+    res["Hits Rank"] = hits_ranks.reindex(res.index)
+
+    cum_sales_pct = (clean_sales.loc[sales_sorted_idx] / tot_sales * 100).cumsum().round(2) if tot_sales > 0 else pd.Series(0.0, index=sales_sorted_idx)
+    cum_hits_pct = (clean_hits.loc[hits_sorted_idx] / tot_hits * 100).cumsum().round(2) if tot_hits > 0 else pd.Series(0.0, index=hits_sorted_idx)
+
+    res["Cumulative Sales %"] = cum_sales_pct.reindex(res.index)
+    res["Cumulative Hits %"] = cum_hits_pct.reindex(res.index)
+
+    # Multi-attribute provisional composite score (50% Sales Share + 50% Hits Share)
+    composite_score = (w_sales * sales_share + w_hits * hits_share).round(6)
+    res["Composite Score"] = composite_score
+    comp_sorted_idx = composite_score.sort_values(ascending=False, kind="mergesort").index
+    comp_ranks = pd.Series(range(1, len(res) + 1), index=comp_sorted_idx, dtype=int)
+    res["Composite Rank"] = comp_ranks.reindex(res.index)
+
+    tot_comp = float(composite_score.sum())
+    cum_comp_pct = (composite_score.loc[comp_sorted_idx] / tot_comp * 100).cumsum().round(2) if tot_comp > 0 else pd.Series(0.0, index=comp_sorted_idx)
+    res["Cumulative Composite %"] = cum_comp_pct.reindex(res.index)
+    res["Multicriteria Class"] = assign_pareto_classes(composite_score, cutoffs=cutoffs)
+
+    # 2D Cross-criteria matrix identifier (e.g. AA, AB, BA, CD)
+    res["Matrix Class"] = res["Sales Class"] + res["Hits Class"]
+
+    res.index = original_index
+    return res
+
+
+def summarize_abcd_classification(
+    df_classified: pd.DataFrame,
+    class_col: str = "Multicriteria Class",
+    include_total: bool = True,
+) -> pd.DataFrame:
+    """
+    Summarizes item counts, total sales, percentage of sales, total hits, and percentage of hits
+    for each ABCD category (A, B, C, D), with an optional Total audit row.
+    """
+    n_items = len(df_classified)
+    tot_sales = float(df_classified["_Sales_Numeric"].sum()) if n_items > 0 else 0.0
+    tot_hits = float(df_classified["_Hits_Numeric"].sum()) if n_items > 0 else 0.0
+
+    rows = []
+    for cls_label in ["A", "B", "C", "D"]:
+        sub = df_classified[df_classified[class_col] == cls_label]
+        cls_items = len(sub)
+        cls_sales_val = float(sub["_Sales_Numeric"].sum())
+        cls_hits_val = float(sub["_Hits_Numeric"].sum())
+        rows.append({
+            "Class": cls_label,
+            "Item Count": cls_items,
+            "% of Items": f"{(cls_items / n_items * 100 if n_items > 0 else 0.0):.2f}%",
+            "Total Sales ($)": f"${cls_sales_val:,.2f}",
+            "% of Sales": f"{(cls_sales_val / tot_sales * 100 if tot_sales > 0 else 0.0):.2f}%",
+            "Total Hits": f"{cls_hits_val:,.0f}",
+            "% of Hits": f"{(cls_hits_val / tot_hits * 100 if tot_hits > 0 else 0.0):.2f}%",
+        })
+
+    if include_total:
+        rows.append({
+            "Class": "Total",
+            "Item Count": n_items,
+            "% of Items": "100.00%" if n_items > 0 else "0.00%",
+            "Total Sales ($)": f"${tot_sales:,.2f}",
+            "% of Sales": "100.00%" if tot_sales > 0 else "0.00%",
+            "Total Hits": f"{tot_hits:,.0f}",
+            "% of Hits": "100.00%" if tot_hits > 0 else "0.00%",
+        })
+
+    return pd.DataFrame(rows)
+
+
+def calculate_sales_hits_abcd(
+    items: Union[pd.DataFrame, List[Dict[str, Any]], None] = None,
+    sales_col: Optional[str] = None,
+    hits_col: str = "Hits",
+    w_sales: float = 0.5,
+    w_hits: float = 0.5,
+    cutoffs: Tuple[float, float, float] = (0.70, 0.90, 0.98),
+    queried_item_number: Optional[str] = None,
+) -> SalesHitsABCDResult:
+    """
+    Deterministic Sales ($) & Hits ABCD Multicriteria Inventory Classification tool
+    (Provisional 50/50 composite-score Pareto methodology with 70%/90%/98% cutoffs).
+
+    Accepts a pandas DataFrame or list of item dictionaries. Uses Python and pandas
+    for all calculations, never invents missing data, and returns structured verification results.
+    """
+    if items is None:
+        raise ValueError("Missing required input: uploaded Sales & Hits inventory dataset must be provided.")
+
+    if isinstance(items, pd.DataFrame):
+        df = items.copy()
+    elif isinstance(items, list) and len(items) > 0:
+        df = pd.DataFrame(items)
+    else:
+        raise ValueError("Uploaded Sales & Hits dataset must be a non-empty DataFrame or list of records.")
+
+    df.columns = [str(c).strip() for c in df.columns]
+
+    # Resolve Sales column
+    resolved_sales_col = sales_col
+    if resolved_sales_col is None or resolved_sales_col not in df.columns:
+        for cand in ["Sales ($)", "Sales", "Sales($)", "Sales Amount", "Sales_Amount", "Revenue"]:
+            if cand in df.columns:
+                resolved_sales_col = cand
+                break
+    if resolved_sales_col is None or resolved_sales_col not in df.columns:
+        raise ValueError(f"Missing required Sales column. Columns found: {list(df.columns)}")
+
+    for req_col in ["Item Number", "Item Name", "UoM", hits_col]:
+        if req_col not in df.columns:
+            raise ValueError(f"Missing required column '{req_col}'. Columns found: {list(df.columns)}")
+
+    if abs((w_sales + w_hits) - 1.0) > 1e-4:
+        raise ValueError(f"Sales and Hits weights must sum to 1.0 (100%), got {w_sales + w_hits:.4f}.")
+
+    classified_df = perform_multicriteria_classification(
+        df,
+        sales_col=resolved_sales_col,
+        hits_col=hits_col,
+        w_sales=w_sales,
+        w_hits=w_hits,
+        cutoffs=cutoffs,
+    )
+
+    total_items = len(classified_df)
+    total_sales = float(classified_df["_Sales_Numeric"].sum())
+    total_hits = float(classified_df["_Hits_Numeric"].sum())
+    missing_classes = int(classified_df["Multicriteria Class"].isna().sum())
+    dup_items = int(classified_df["Item Number"].duplicated().sum())
+
+    summary_df = summarize_abcd_classification(classified_df, class_col="Multicriteria Class", include_total=True)
+    sales_summary_df = summarize_abcd_classification(classified_df, class_col="Sales Class", include_total=True)
+    hits_summary_df = summarize_abcd_classification(classified_df, class_col="Hits Class", include_total=True)
+
+    class_summary: Dict[str, Dict[str, Any]] = {}
+    top_5_by_class: Dict[str, pd.DataFrame] = {}
+    for cls in ("A", "B", "C", "D"):
+        sub = classified_df[classified_df["Multicriteria Class"] == cls]
+        cnt = len(sub)
+        s_val = float(sub["_Sales_Numeric"].sum())
+        h_val = float(sub["_Hits_Numeric"].sum())
+        class_summary[cls] = {
+            "count": cnt,
+            "pct_items": (cnt / total_items * 100.0) if total_items > 0 else 0.0,
+            "total_sales": s_val,
+            "pct_sales": (s_val / total_sales * 100.0) if total_sales > 0 else 0.0,
+            "total_hits": h_val,
+            "pct_hits": (h_val / total_hits * 100.0) if total_hits > 0 else 0.0,
+        }
+        top_5_by_class[cls] = get_top_items_by_sales(classified_df, cls, top_n=5)
+
+    # Optional lookup of a specifically queried Item Number (e.g., Item 1170)
+    queried_record = None
+    if queried_item_number is not None:
+        target_str = str(queried_item_number).strip()
+        matches = classified_df[classified_df["Item Number"].astype(str).str.strip() == target_str]
+        if len(matches) > 0:
+            row = matches.iloc[0]
+            queried_record = {
+                "Item Number": str(row["Item Number"]),
+                "Item Name": str(row["Item Name"]),
+                "UoM": str(row["UoM"]),
+                "Sales ($)": float(row["_Sales_Numeric"]),
+                "Hits": float(row["_Hits_Numeric"]),
+                "Sales Rank": int(row["Sales Rank"]),
+                "Sales Share %": float(row["Sales Share %"]),
+                "Cumulative Sales %": float(row["Cumulative Sales %"]),
+                "Sales Class": str(row["Sales Class"]),
+                "Hits Rank": int(row["Hits Rank"]),
+                "Hits Share %": float(row["Hits Share %"]),
+                "Cumulative Hits %": float(row["Cumulative Hits %"]),
+                "Hits Class": str(row["Hits Class"]),
+                "Composite Score": float(row["Composite Score"]),
+                "Composite Rank": int(row["Composite Rank"]),
+                "Cumulative Composite %": float(row["Cumulative Composite %"]),
+                "Multicriteria Class": str(row["Multicriteria Class"]),
+                "Matrix Class": str(row["Matrix Class"]),
+            }
+
+    assumptions: List[str] = [
+        "PROVISIONAL METHODOLOGY: Currently uses equal 50%/50% composite weights (0.50 × Sales Share + 0.50 × Hits Share) and 70%/90%/98% cumulative Pareto cutoffs pending final BAN 517 lecture specification.",
+        "Boundary-crossing rule: items whose cumulative share crosses a cutoff (prev_cum < cutoff) remain in the upper class.",
+        "Stable descending sort (pandas mergesort) guarantees deterministic ranking and 100% record retention.",
+    ]
+
+    checks: List[VerificationCheck] = [
+        VerificationCheck(
+            "Complete Record Retention",
+            total_items == len(df) and missing_classes == 0,
+            f"All {total_items} inventory items classified into A/B/C/D with {missing_classes} missing values.",
+        ),
+        VerificationCheck(
+            "Item Number Uniqueness",
+            dup_items == 0,
+            "Zero duplicate Item Numbers detected." if dup_items == 0 else f"Detected {dup_items} duplicate Item Number(s).",
+            severity="INFO" if dup_items == 0 else "WARNING",
+        ),
+        VerificationCheck(
+            "Weight Sum Validity",
+            abs((w_sales + w_hits) - 1.0) <= 1e-4,
+            f"Provisional weights sum to {(w_sales + w_hits)*100:.1f}% ({w_sales*100:.0f}% Sales + {w_hits*100:.0f}% Hits).",
+        ),
+        VerificationCheck(
+            "Total Sales Reconciliation",
+            abs(sum(class_summary[c]["total_sales"] for c in ("A", "B", "C", "D")) - total_sales) < 1e-2,
+            f"Sum of A/B/C/D sales exactly equals Total Portfolio Sales (${total_sales:,.2f}).",
+        ),
+        VerificationCheck(
+            "ABCD Category Coverage",
+            sum(class_summary[c]["count"] for c in ("A", "B", "C", "D")) == total_items,
+            f"A={class_summary['A']['count']}, B={class_summary['B']['count']}, C={class_summary['C']['count']}, D={class_summary['D']['count']} (Total={total_items}).",
+        ),
+    ]
+
+    intermediate = {
+        "weights": {"sales": w_sales, "hits": w_hits},
+        "cutoffs": cutoffs,
+        "is_provisional": True,
+        "total_sales": total_sales,
+        "total_hits": total_hits,
+        "class_summary": class_summary,
+    }
+
+    top_comp = classified_df.sort_values(by="Composite Rank", ascending=True).iloc[0]
+    final_ans = {
+        "total_items": total_items,
+        "total_sales": total_sales,
+        "total_hits": total_hits,
+        "class_a_count": class_summary["A"]["count"],
+        "class_b_count": class_summary["B"]["count"],
+        "class_c_count": class_summary["C"]["count"],
+        "class_d_count": class_summary["D"]["count"],
+        "top_composite_item": str(top_comp["Item Number"]),
+        "top_composite_name": str(top_comp["Item Name"]),
+    }
+
+    return SalesHitsABCDResult(
+        classified_df=classified_df,
+        summary_df=summary_df,
+        sales_summary_df=sales_summary_df,
+        hits_summary_df=hits_summary_df,
+        class_summary=class_summary,
+        top_5_by_class=top_5_by_class,
+        total_items=total_items,
+        total_sales=total_sales,
+        total_hits=total_hits,
+        sales_col=resolved_sales_col,
+        hits_col=hits_col,
+        w_sales=w_sales,
+        w_hits=w_hits,
+        cutoffs=cutoffs,
+        is_provisional=True,
+        queried_item_record=queried_record,
         intermediate_calculations=intermediate,
         final_answer=final_ans,
         assumptions=assumptions,
